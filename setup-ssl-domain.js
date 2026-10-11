@@ -189,15 +189,25 @@ const CONFIG = {
   domain: resolvedDomain,
   email: cliFlags.email || cliFlags.m || getEnv('SSL_EMAIL') || process.env.SSL_EMAIL || `admin@${resolvedDomain}`,
   
+  webEnabled: cliFlags['web-enabled'] !== undefined ? (cliFlags['web-enabled'] === true || cliFlags['web-enabled'] === 'true') : (getEnv('WEB_ENABLED') !== 'false'),
   webSubdomain: cliFlags['web-sub'] || getEnv('WEB_SUBDOMAIN') || 'saasphc',
+  webPort: parseInt(cliFlags['web-port'] || getEnv('WEB_PORT') || 3000, 10),
+
+  apiEnabled: cliFlags['api-enabled'] !== undefined ? (cliFlags['api-enabled'] === true || cliFlags['api-enabled'] === 'true') : (getEnv('API_ENABLED') !== 'false'),
   apiSubdomain: cliFlags['api-sub'] || getEnv('API_SUBDOMAIN') || 'apiphc',
+  apiPort: parseInt(cliFlags['api-port'] || getEnv('API_PORT') || 5000, 10),
+
+  adminEnabled: cliFlags['admin-enabled'] !== undefined ? (cliFlags['admin-enabled'] === true || cliFlags['admin-enabled'] === 'true') : (getEnv('ADMIN_ENABLED') !== 'false'),
   adminSubdomain: cliFlags['admin-sub'] || getEnv('ADMIN_SUBDOMAIN') || 'adminphc',
+  adminPort: parseInt(cliFlags['admin-port'] || getEnv('ADMIN_PORT') || 3001, 10),
+
+  editorEnabled: cliFlags['editor-enabled'] !== undefined ? (cliFlags['editor-enabled'] === true || cliFlags['editor-enabled'] === 'true') : (getEnv('EDITOR_ENABLED') !== 'false'),
   editorSubdomain: cliFlags['editor-sub'] || getEnv('EDITOR_SUBDOMAIN') || 'editorphc',
-  
-  webPort: 3000,
-  apiPort: 5000,
-  adminPort: 3001,
-  editorPort: 3002,
+  editorPort: parseInt(cliFlags['editor-port'] || getEnv('EDITOR_PORT') || 3002, 10),
+
+  superadminEnabled: cliFlags['superadmin-enabled'] !== undefined ? (cliFlags['superadmin-enabled'] === true || cliFlags['superadmin-enabled'] === 'true') : (getEnv('SUPERADMIN_ENABLED') !== 'false'),
+  superadminSubdomain: cliFlags['superadmin-sub'] || getEnv('SUPERADMIN_SUBDOMAIN') || 'superadminphc',
+  superadminPort: parseInt(cliFlags['superadmin-port'] || getEnv('SUPERADMIN_PORT') || 3003, 10),
   
   debug: cliFlags.debug || cliFlags.v || false,
   useFreeDomainFallback: useFreeDomain
@@ -307,27 +317,83 @@ async function startSslDomainSetup() {
 
 
 
-      const webDomain = CONFIG.useFreeDomainFallback ? `saasphc-${sslipDomain}` : `${CONFIG.webSubdomain}.${activeDomain}`;
-      const apiDomain = CONFIG.useFreeDomainFallback ? `apiphc-${sslipDomain}` : `${CONFIG.apiSubdomain}.${activeDomain}`;
-      const adminDomain = CONFIG.useFreeDomainFallback ? `adminphc-${sslipDomain}` : `${CONFIG.adminSubdomain}.${activeDomain}`;
-      const editorDomain = CONFIG.useFreeDomainFallback ? `editorphc-${sslipDomain}` : `${CONFIG.editorSubdomain}.${activeDomain}`;
+      const services = [
+        {
+          name: 'Storefront',
+          key: 'web',
+          enabled: CONFIG.webEnabled,
+          subdomain: CONFIG.webSubdomain,
+          port: CONFIG.webPort,
+          isApex: true,
+          clientMaxBodySize: null
+        },
+        {
+          name: 'API Backend',
+          key: 'api',
+          enabled: CONFIG.apiEnabled,
+          subdomain: CONFIG.apiSubdomain,
+          port: CONFIG.apiPort,
+          isApex: false,
+          clientMaxBodySize: '60M'
+        },
+        {
+          name: 'Admin Dashboard',
+          key: 'admin',
+          enabled: CONFIG.adminEnabled,
+          subdomain: CONFIG.adminSubdomain,
+          port: CONFIG.adminPort,
+          isApex: false,
+          clientMaxBodySize: null
+        },
+        {
+          name: '3D Editor',
+          key: 'editor',
+          enabled: CONFIG.editorEnabled,
+          subdomain: CONFIG.editorSubdomain,
+          port: CONFIG.editorPort,
+          isApex: false,
+          clientMaxBodySize: null
+        },
+        {
+          name: 'Super Admin',
+          key: 'superadmin',
+          enabled: CONFIG.superadminEnabled,
+          subdomain: CONFIG.superadminSubdomain,
+          port: CONFIG.superadminPort,
+          isApex: false,
+          clientMaxBodySize: null
+        }
+      ].filter(s => s.enabled);
 
-      log('DOMAINS', 'Configuring microservice public endpoints:', colors.magenta);
-      console.log(`  - Storefront: ${colors.cyan}https://${webDomain}${colors.reset}`);
-      console.log(`  - API Backend: ${colors.cyan}https://${apiDomain}${colors.reset}`);
-      console.log(`  - Admin App:   ${colors.cyan}https://${adminDomain}${colors.reset}`);
-      console.log(`  - 3D Editor:   ${colors.cyan}https://${editorDomain}${colors.reset}\n`);
+      if (services.length === 0) {
+        throw new Error('No microservices are enabled for SSL and reverse proxy configuration.');
+      }
 
-      const webServerNames = CONFIG.useFreeDomainFallback
-        ? webDomain
-        : `${webDomain} ${activeDomain} www.${activeDomain}`;
+      log('DOMAINS', 'Configuring microservice public endpoints & port routing:', colors.magenta);
+      const serverBlocks = [];
+      const certbotDomains = [];
 
-      const nginxConfig = `
+      for (const s of services) {
+        const domain = CONFIG.useFreeDomainFallback
+          ? `${s.subdomain}-${sslipDomain}`
+          : `${s.subdomain}.${activeDomain}`;
+        
+        certbotDomains.push(domain);
+
+        const serverNames = (s.isApex && !CONFIG.useFreeDomainFallback)
+          ? `${domain} ${activeDomain} www.${activeDomain}`
+          : domain;
+
+        console.log(`  - ${s.name.padEnd(16)}: ${colors.cyan}https://${domain}${colors.reset} -> http://127.0.0.1:${s.port}`);
+
+        const bodyLimitHeader = s.clientMaxBodySize ? `        client_max_body_size ${s.clientMaxBodySize};` : '';
+
+        serverBlocks.push(`
 server {
     listen 80;
-    server_name ${webServerNames};
+    server_name ${serverNames};
     location / {
-        proxy_pass http://127.0.0.1:${CONFIG.webPort};
+        proxy_pass http://127.0.0.1:${s.port};
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection 'upgrade';
@@ -336,73 +402,28 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+${bodyLimitHeader}
     }
 }
+`);
+      }
 
-server {
-    listen 80;
-    server_name ${apiDomain};
-    location / {
-        proxy_pass http://127.0.0.1:${CONFIG.apiPort};
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection 'upgrade';
-        proxy_set_header Host $host;
-        proxy_cache_bypass $http_upgrade;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        client_max_body_size 60M;
-    }
-}
-
-server {
-    listen 80;
-    server_name ${adminDomain};
-    location / {
-        proxy_pass http://127.0.0.1:${CONFIG.adminPort};
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection 'upgrade';
-        proxy_set_header Host $host;
-        proxy_cache_bypass $http_upgrade;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
-}
-
-server {
-    listen 80;
-    server_name ${editorDomain};
-    location / {
-        proxy_pass http://127.0.0.1:${CONFIG.editorPort};
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection 'upgrade';
-        proxy_set_header Host $host;
-        proxy_cache_bypass $http_upgrade;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
-}
-`;
-
+      const nginxConfig = serverBlocks.join('\n');
       const b64Config = Buffer.from(nginxConfig).toString('base64');
       const confPath = '/etc/nginx/sites-available/phc_commerce.conf';
 
-      log('NGINX', 'Deploying Nginx reverse proxy configuration...', colors.yellow);
+      log('NGINX', 'Deploying dynamic Nginx reverse proxy configuration...', colors.yellow);
       await execRemote(conn, `echo "${b64Config}" | base64 -d | sudo tee ${confPath} > /dev/null`);
       await execRemote(conn, `sudo ln -sf ${confPath} /etc/nginx/sites-enabled/phc_commerce.conf`);
       await execRemote(conn, 'sudo rm -f /etc/nginx/sites-enabled/default || true');
       await execRemote(conn, 'sudo nginx -t && sudo systemctl reload nginx');
 
-      log('CERTBOT', `Provisioning Let's Encrypt TLS/SSL certificates for ${webDomain}, ${apiDomain}, ${adminDomain}, ${editorDomain}...`, colors.magenta);
-      const certbotCmd = `sudo certbot --nginx --non-interactive --agree-tos -m ${CONFIG.email} -d ${webDomain} -d ${apiDomain} -d ${adminDomain} -d ${editorDomain} --redirect || true`;
+      log('CERTBOT', `Provisioning Let's Encrypt TLS/SSL certificates for ${certbotDomains.join(', ')}...`, colors.magenta);
+      const certbotArgs = certbotDomains.map(d => `-d ${d}`).join(' ');
+      const certbotCmd = `sudo certbot --nginx --non-interactive --agree-tos -m ${CONFIG.email} ${certbotArgs} --redirect || true`;
       await execRemote(conn, certbotCmd);
 
-      if (!CONFIG.useFreeDomainFallback) {
+      if (!CONFIG.useFreeDomainFallback && services.some(s => s.isApex)) {
         log('CERTBOT', `Attempting TLS/SSL certificates for apex domains: ${activeDomain}, www.${activeDomain}...`, colors.magenta);
         const certbotApexCmd = `sudo certbot --nginx --non-interactive --agree-tos -m ${CONFIG.email} -d ${activeDomain} -d www.${activeDomain} --redirect || true`;
         await execRemote(conn, certbotApexCmd);

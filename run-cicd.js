@@ -213,11 +213,25 @@ async function main() {
   const targetDomain = getConf('target-domain', 'TARGET_DOMAIN', 'dunlin.io');
   const sslEmail = getConf('email', 'SSL_EMAIL', `admin@${targetDomain}`);
 
+  const webEnabled = getConf('web-enabled', 'WEB_ENABLED', 'true') !== 'false';
   const webSub = getConf('web-sub', 'WEB_SUBDOMAIN', 'saasphc');
+  const webPort = parseInt(getConf('web-port', 'WEB_PORT', 3000), 10);
+
+  const apiEnabled = getConf('api-enabled', 'API_ENABLED', 'true') !== 'false';
   const apiSub = getConf('api-sub', 'API_SUBDOMAIN', 'apiphc');
+  const apiPort = parseInt(getConf('api-port', 'API_PORT', 5000), 10);
+
+  const adminEnabled = getConf('admin-enabled', 'ADMIN_ENABLED', 'true') !== 'false';
   const adminSub = getConf('admin-sub', 'ADMIN_SUBDOMAIN', 'adminphc');
+  const adminPort = parseInt(getConf('admin-port', 'ADMIN_PORT', 3001), 10);
+
+  const editorEnabled = getConf('editor-enabled', 'EDITOR_ENABLED', 'true') !== 'false';
   const editorSub = getConf('editor-sub', 'EDITOR_SUBDOMAIN', 'editorphc');
+  const editorPort = parseInt(getConf('editor-port', 'EDITOR_PORT', 3002), 10);
+
+  const superadminEnabled = getConf('superadmin-enabled', 'SUPERADMIN_ENABLED', 'true') !== 'false';
   const superadminSub = getConf('superadmin-sub', 'SUPERADMIN_SUBDOMAIN', 'superadminphc');
+  const superadminPort = parseInt(getConf('superadmin-port', 'SUPERADMIN_PORT', 3003), 10);
 
   // Execution switches
   const cleanDeploy = cliFlags.clean !== undefined ? (cliFlags.clean === true || cliFlags.clean === 'true') : (getConf('clean', 'CLEAN_DEPLOY', 'true') === 'true');
@@ -275,11 +289,13 @@ async function main() {
   console.log(`  ${colors.bright}Clean Deploy:${colors.reset}         ${cleanDeploy ? 'YES' : 'NO'}`);
   console.log(`  ${colors.bright}Docker Build:${colors.reset}         ${dockerBuild ? 'YES (--build)' : 'NO'}`);
   console.log(`  ${colors.bright}Provision SSL:${colors.reset}        ${setupSsl ? 'YES' : 'NO'}`);
-  console.log(`\n  ${colors.bright}Dynamic Endpoints to Apply:${colors.reset}`);
-  console.log(`    - Storefront:     ${colors.green}${storeUrl}${colors.reset}`);
-  console.log(`    - Express API:    ${colors.green}${apiUrl}${colors.reset}`);
-  console.log(`    - Admin Portal:   ${colors.green}${adminUrl}${colors.reset}`);
-  console.log(`    - 3D Editor:      ${colors.green}${editorUrl}${colors.reset}\n`);
+  console.log(`\n  ${colors.bright}Configured Services & Port Routing:${colors.reset}`);
+  if (webEnabled)        console.log(`    - 🌐 Storefront:    ${colors.green}${storeUrl}${colors.reset} -> http://127.0.0.1:${webPort}`);
+  if (apiEnabled)        console.log(`    - ⚙️  Backend API:   ${colors.green}${apiUrl}${colors.reset} -> http://127.0.0.1:${apiPort}`);
+  if (adminEnabled)      console.log(`    - 📊 Admin Portal:  ${colors.green}${adminUrl}${colors.reset} -> http://127.0.0.1:${adminPort}`);
+  if (editorEnabled)     console.log(`    - 🎨 3D Editor:     ${colors.green}${editorUrl}${colors.reset} -> http://127.0.0.1:${editorPort}`);
+  if (superadminEnabled) console.log(`    - 🛡️  Super Admin:   ${colors.green}${superadminUrl}${colors.reset} -> http://127.0.0.1:${superadminPort}`);
+  console.log('');
 
   if (dryRun) {
     log('DRY-RUN', 'Dry run enabled. No changes written to disk, no remote commands executed.', colors.yellow);
@@ -294,6 +310,12 @@ async function main() {
   if (deployEnv === 'dev') {
     // 1. Root .env (dev frontend)
     updateEnvFile(path.resolve(ROOT_DIR, '.env'), {
+      PORT: webPort,
+      WEB_PORT: webPort,
+      API_PORT: apiPort,
+      ADMIN_PORT: adminPort,
+      EDITOR_PORT: editorPort,
+      SUPERADMIN_PORT: superadminPort,
       TARGET_DOMAIN: domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain,
       NEXT_PUBLIC_API_URL: apiUrl,
       NEXT_PUBLIC_ADMIN_URL: adminUrl,
@@ -302,9 +324,12 @@ async function main() {
 
     // 2. phc_express/.env and phc_express/.env.dev
     const expressUpdates = {
+      PORT: apiPort,
+      API_PORT: apiPort,
       TARGET_DOMAIN: domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain,
       FRONTEND_URL: storeUrl,
       ADMIN_URL: adminUrl,
+      SUPERADMIN_URL: superadminUrl,
       ALLOWED_ORIGINS: allowedOrigins
     };
     updateEnvFile(path.resolve(ROOT_DIR, 'phc_express', '.env'), expressUpdates);
@@ -312,12 +337,14 @@ async function main() {
 
     // 3. phc_commerce_admin/.env
     updateEnvFile(path.resolve(ROOT_DIR, 'phc_commerce_admin', '.env'), {
+      PORT: adminPort,
       VITE_API_URL: apiUrl,
       VITE_EDITOR_URL: editorUrl
     });
 
     // 4. 3d-editor-react/.env
     updateEnvFile(path.resolve(ROOT_DIR, '3d-editor-react', '.env'), {
+      PORT: editorPort,
       REACT_APP_API_URL: apiBase,
       REACT_APP_ADMIN_URL: adminUrl,
       REACT_APP_STOREFRONT_URL: storeUrl
@@ -325,6 +352,7 @@ async function main() {
 
     // 5. Docker container env files
     updateEnvFile(path.resolve(ROOT_DIR, 'env.docker'), {
+      PORT: apiPort,
       TARGET_DOMAIN: domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain,
       FRONTEND_URL: storeUrl,
       ADMIN_URL: adminUrl,
@@ -333,6 +361,7 @@ async function main() {
     });
 
     updateEnvFile(path.resolve(ROOT_DIR, 'env.frontend.docker'), {
+      PORT: webPort,
       TARGET_DOMAIN: domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain,
       NEXT_PUBLIC_API_URL: apiUrl,
       NEXT_PUBLIC_ADMIN_URL: adminUrl,
@@ -340,11 +369,13 @@ async function main() {
     });
 
     updateEnvFile(path.resolve(ROOT_DIR, 'env.admin.docker'), {
+      PORT: adminPort,
       VITE_API_URL: apiUrl,
       VITE_EDITOR_URL: editorUrl
     });
 
     updateEnvFile(path.resolve(ROOT_DIR, 'env.editor.docker'), {
+      PORT: editorPort,
       REACT_APP_API_URL: apiBase,
       REACT_APP_ADMIN_URL: adminUrl,
       REACT_APP_STOREFRONT_URL: storeUrl
@@ -354,6 +385,7 @@ async function main() {
   } else {
     // Production: update docker env files without touching .env.production
     updateEnvFile(path.resolve(ROOT_DIR, 'env.docker'), {
+      PORT: apiPort,
       TARGET_DOMAIN: domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain,
       FRONTEND_URL: storeUrl,
       ADMIN_URL: adminUrl,
@@ -362,6 +394,7 @@ async function main() {
     });
 
     updateEnvFile(path.resolve(ROOT_DIR, 'env.frontend.docker'), {
+      PORT: webPort,
       TARGET_DOMAIN: domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain,
       NEXT_PUBLIC_API_URL: apiUrl,
       NEXT_PUBLIC_ADMIN_URL: adminUrl,
@@ -369,11 +402,13 @@ async function main() {
     });
 
     updateEnvFile(path.resolve(ROOT_DIR, 'env.admin.docker'), {
+      PORT: adminPort,
       VITE_API_URL: apiUrl,
       VITE_EDITOR_URL: editorUrl
     });
 
     updateEnvFile(path.resolve(ROOT_DIR, 'env.editor.docker'), {
+      PORT: editorPort,
       REACT_APP_API_URL: apiBase,
       REACT_APP_ADMIN_URL: adminUrl,
       REACT_APP_STOREFRONT_URL: storeUrl
@@ -423,7 +458,12 @@ async function main() {
       `--port=${sshPort}`,
       `--dest=${remoteDir}`,
       `--env=${deployEnv}`,
-      `--file=${deployEnv === 'dev' ? 'docker-compose.yml' : 'docker-compose.prod.yml'}`
+      `--file=${deployEnv === 'dev' ? 'docker-compose.yml' : 'docker-compose.prod.yml'}`,
+      `--web-port=${webPort}`,
+      `--api-port=${apiPort}`,
+      `--admin-port=${adminPort}`,
+      `--editor-port=${editorPort}`,
+      `--superadmin-port=${superadminPort}`
     ];
     if (sshKey) serverArgs.push(`--key=${sshKey}`);
     if (sshPass) serverArgs.push(`--pass=${sshPass}`);
@@ -444,10 +484,21 @@ async function main() {
       `--host=${sshHost}`,
       `--user=${sshUser}`,
       `--port=${sshPort}`,
+      `--web-enabled=${webEnabled}`,
       `--web-sub=${webSub}`,
+      `--web-port=${webPort}`,
+      `--api-enabled=${apiEnabled}`,
       `--api-sub=${apiSub}`,
+      `--api-port=${apiPort}`,
+      `--admin-enabled=${adminEnabled}`,
       `--admin-sub=${adminSub}`,
-      `--editor-sub=${editorSub}`
+      `--admin-port=${adminPort}`,
+      `--editor-enabled=${editorEnabled}`,
+      `--editor-sub=${editorSub}`,
+      `--editor-port=${editorPort}`,
+      `--superadmin-enabled=${superadminEnabled}`,
+      `--superadmin-sub=${superadminSub}`,
+      `--superadmin-port=${superadminPort}`
     ];
     if (sshKey) sslArgs.push(`--key=${sshKey}`);
     if (sshPass) sslArgs.push(`--pass=${sshPass}`);
@@ -471,11 +522,13 @@ async function main() {
   console.log(`  ${colors.bright}Deployed Environment:${colors.reset}  ${deployEnv.toUpperCase()}`);
   console.log(`  ${colors.bright}Deployed Mode:${colors.reset}         ${domainMode.toUpperCase()}`);
   console.log(`  ${colors.bright}Target Server:${colors.reset}         ${sshUser}@${sshHost}`);
-  console.log(`\n  ${colors.bright}Active Service URLs:${colors.reset}`);
-  console.log(`    - 🌐 Storefront:   ${colors.cyan}${storeUrl}${colors.reset}`);
-  console.log(`    - ⚙️  Backend API:  ${colors.cyan}${apiUrl}${colors.reset}`);
-  console.log(`    - 📊 Admin Portal: ${colors.cyan}${adminUrl}${colors.reset}`);
-  console.log(`    - 🎨 3D Editor:    ${colors.cyan}${editorUrl}${colors.reset}\n`);
+  console.log(`\n  ${colors.bright}Active Service URLs & Host Ports:${colors.reset}`);
+  if (webEnabled)        console.log(`    - 🌐 Storefront:   ${colors.cyan}${storeUrl}${colors.reset} (Port ${webPort})`);
+  if (apiEnabled)        console.log(`    - ⚙️  Backend API:  ${colors.cyan}${apiUrl}${colors.reset} (Port ${apiPort})`);
+  if (adminEnabled)      console.log(`    - 📊 Admin Portal: ${colors.cyan}${adminUrl}${colors.reset} (Port ${adminPort})`);
+  if (editorEnabled)     console.log(`    - 🎨 3D Editor:    ${colors.cyan}${editorUrl}${colors.reset} (Port ${editorPort})`);
+  if (superadminEnabled) console.log(`    - 🛡️  Super Admin:  ${colors.cyan}${superadminUrl}${colors.reset} (Port ${superadminPort})`);
+  console.log('');
 }
 
 main().catch(err => {

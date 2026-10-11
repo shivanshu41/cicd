@@ -273,9 +273,15 @@ async function startPm2DockerService() {
       
       const buildFlag = CONFIG.build ? '--build' : '';
       const recreateFlag = CONFIG.recreate ? '--force-recreate' : '';
-      const serviceTarget = CONFIG.service || 'frontend api admin editor';
+      const serviceTarget = CONFIG.service || '';
       const composeFilePath = `${CONFIG.remoteDir}/${composeFileName}`;
       const composeArgs = `docker compose -f ${composeFilePath} up ${buildFlag} ${recreateFlag} ${serviceTarget}`.replace(/\s+/g, ' ').trim();
+
+      const webPort = parseInt(cliFlags['web-port'] || getVal('WEB_PORT', 3000), 10);
+      const apiPort = parseInt(cliFlags['api-port'] || getVal('API_PORT', 5000), 10);
+      const adminPort = parseInt(cliFlags['admin-port'] || getVal('ADMIN_PORT', 3001), 10);
+      const editorPort = parseInt(cliFlags['editor-port'] || getVal('EDITOR_PORT', 3002), 10);
+      const superadminPort = parseInt(cliFlags['superadmin-port'] || getVal('SUPERADMIN_PORT', 3003), 10);
       
       const ecosystemPath = `${CONFIG.remoteDir}/ecosystem.config.js`;
       const ecosystemConfig = `
@@ -289,7 +295,12 @@ module.exports = {
     watch: false,
     max_memory_restart: '1G',
     env: {
-      NODE_ENV: 'production'
+      NODE_ENV: '${CONFIG.deployEnv === 'prod' ? 'production' : 'development'}',
+      WEB_PORT: '${webPort}',
+      API_PORT: '${apiPort}',
+      ADMIN_PORT: '${adminPort}',
+      EDITOR_PORT: '${editorPort}',
+      SUPERADMIN_PORT: '${superadminPort}'
     }
   }]
 };
