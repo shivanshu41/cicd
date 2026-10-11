@@ -363,27 +363,6 @@ const CONFIG = {
   
   domain: resolvedDomain,
   email: cliFlags.email || cliFlags.m || getEnv('SSL_EMAIL') || process.env.SSL_EMAIL || `admin@${resolvedDomain}`,
-  
-  webEnabled: cliFlags['web-enabled'] !== undefined ? (cliFlags['web-enabled'] === true || cliFlags['web-enabled'] === 'true') : (getEnv('WEB_ENABLED') !== 'false'),
-  webSubdomain: cliFlags['web-sub'] || getEnv('WEB_SUBDOMAIN') || 'saasphc',
-  webPort: parseInt(cliFlags['web-port'] || getEnv('WEB_PORT') || 3000, 10),
-
-  apiEnabled: cliFlags['api-enabled'] !== undefined ? (cliFlags['api-enabled'] === true || cliFlags['api-enabled'] === 'true') : (getEnv('API_ENABLED') !== 'false'),
-  apiSubdomain: cliFlags['api-sub'] || getEnv('API_SUBDOMAIN') || 'apiphc',
-  apiPort: parseInt(cliFlags['api-port'] || getEnv('API_PORT') || 5000, 10),
-
-  adminEnabled: cliFlags['admin-enabled'] !== undefined ? (cliFlags['admin-enabled'] === true || cliFlags['admin-enabled'] === 'true') : (getEnv('ADMIN_ENABLED') !== 'false'),
-  adminSubdomain: cliFlags['admin-sub'] || getEnv('ADMIN_SUBDOMAIN') || 'adminphc',
-  adminPort: parseInt(cliFlags['admin-port'] || getEnv('ADMIN_PORT') || 3001, 10),
-
-  editorEnabled: cliFlags['editor-enabled'] !== undefined ? (cliFlags['editor-enabled'] === true || cliFlags['editor-enabled'] === 'true') : (getEnv('EDITOR_ENABLED') !== 'false'),
-  editorSubdomain: cliFlags['editor-sub'] || getEnv('EDITOR_SUBDOMAIN') || 'editorphc',
-  editorPort: parseInt(cliFlags['editor-port'] || getEnv('EDITOR_PORT') || 3002, 10),
-
-  superadminEnabled: cliFlags['superadmin-enabled'] !== undefined ? (cliFlags['superadmin-enabled'] === true || cliFlags['superadmin-enabled'] === 'true') : (getEnv('SUPERADMIN_ENABLED') !== 'false'),
-  superadminSubdomain: cliFlags['superadmin-sub'] || getEnv('SUPERADMIN_SUBDOMAIN') || 'superadminphc',
-  superadminPort: parseInt(cliFlags['superadmin-port'] || getEnv('SUPERADMIN_PORT') || 3003, 10),
-  
   debug: cliFlags.debug || cliFlags.v || false,
   useFreeDomainFallback: useFreeDomain
 };
@@ -492,7 +471,8 @@ async function startSslDomainSetup() {
 
 
 
-      const services = getDiscoveredServices(fileEnv, cliFlags).filter(s => s.enabled);
+      const mergedEnv = { ...fileEnv, ...process.env };
+      const services = getDiscoveredServices(mergedEnv, cliFlags).filter(s => s.enabled);
 
       if (services.length === 0) {
         throw new Error('No microservices are enabled for SSL and reverse proxy configuration.');

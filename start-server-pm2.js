@@ -277,23 +277,27 @@ async function startPm2DockerService() {
       const composeFilePath = `${CONFIG.remoteDir}/${composeFileName}`;
       const composeArgs = `docker compose -f ${composeFilePath} up ${buildFlag} ${recreateFlag} ${serviceTarget}`.replace(/\s+/g, ' ').trim();
 
-      const standardPorts = {
-        WEB_PORT: 3000,
-        API_PORT: 5000,
-        ADMIN_PORT: 3001,
-        EDITOR_PORT: 3002,
-        SUPERADMIN_PORT: 3003
-      };
       const envPortEntries = {
         NODE_ENV: `'${CONFIG.deployEnv === 'prod' ? 'production' : 'development'}'`
       };
-      Object.entries(standardPorts).forEach(([k, defaultPort]) => {
-        const flagName = k.toLowerCase().replace('_', '-');
-        envPortEntries[k] = `'${parseInt(cliFlags[flagName] || getVal(k, defaultPort), 10)}'`;
+
+      const ignoredPorts = new Set(['SSH', 'DB', 'DATABASE', 'MONGO', 'MONGODB', 'REDIS', 'POSTGRES', 'MYSQL']);
+
+      // 1. Scan CLI flags for any --<service>-port
+      Object.keys(cliFlags).forEach(rawKey => {
+        const match = rawKey.match(/^([a-z0-9_-]+)-port$/i);
+        if (match) {
+          const prefix = match[1].toUpperCase().replace(/-/g, '_');
+          if (!ignoredPorts.has(prefix)) {
+            const p = parseInt(cliFlags[rawKey], 10);
+            if (!isNaN(p)) {
+              envPortEntries[`${prefix}_PORT`] = `'${p}'`;
+            }
+          }
+        }
       });
 
-      // Also dynamically collect any custom <NAME>_PORT from cicdEnv or process.env
-      const ignoredPorts = new Set(['SSH', 'DB', 'DATABASE', 'MONGO', 'MONGODB', 'REDIS', 'POSTGRES', 'MYSQL']);
+      // 2. Scan cicdEnv and process.env for any <NAME>_PORT
       const allEnvs = { ...cicdEnv, ...process.env };
       Object.keys(allEnvs).forEach(rawKey => {
         const match = rawKey.match(/^([A-Z0-9_]+)_PORT$/i);
@@ -308,6 +312,15 @@ async function startPm2DockerService() {
           }
         }
       });
+
+      // 3. Fallback: only if zero service ports were discovered anywhere, supply defaults
+      const hasDiscoveredPorts = Object.keys(envPortEntries).some(k => k.endsWith('_PORT'));
+      if (!hasDiscoveredPorts) {
+        const defaults = { WEB_PORT: 3000, API_PORT: 5000, ADMIN_PORT: 3001, EDITOR_PORT: 3002, SUPERADMIN_PORT: 3003 };
+        Object.entries(defaults).forEach(([k, defaultPort]) => {
+          envPortEntries[k] = `'${defaultPort}'`;
+        });
+      }
 
       const envFormatted = Object.entries(envPortEntries)
         .map(([k, v]) => `      ${k}: ${v}`)

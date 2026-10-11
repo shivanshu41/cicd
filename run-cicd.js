@@ -389,8 +389,9 @@ async function main() {
   const targetDomain = getConf('target-domain', 'TARGET_DOMAIN', 'dunlin.io');
   const sslEmail = getConf('email', 'SSL_EMAIL', `admin@${targetDomain}`);
 
-  // Dynamic Service Discovery from .env.cicd and CLI
-  const services = getDiscoveredServices(cicdEnv, cliFlags);
+  // Dynamic Service Discovery from .env.cicd, process.env, and CLI
+  const mergedEnv = { ...cicdEnv, ...process.env };
+  const services = getDiscoveredServices(mergedEnv, cliFlags);
   const enabledServices = services.filter(s => s.enabled);
 
   // Calculate dynamic URLs for each enabled service
@@ -415,12 +416,6 @@ async function main() {
   const adminPort = adminSvc.port;
   const editorPort = editorSvc.port;
   const superadminPort = superadminSvc.port;
-
-  const webEnabled = webSvc.enabled;
-  const apiEnabled = apiSvc.enabled;
-  const adminEnabled = adminSvc.enabled;
-  const editorEnabled = editorSvc.enabled;
-  const superadminEnabled = superadminSvc.enabled;
 
   const storeUrl = webSvc.publicUrl;
   const apiUrl = apiSvc.publicUrl;
@@ -481,19 +476,20 @@ async function main() {
   log('SYNC', `Synchronizing environment files for ${deployEnv.toUpperCase()} deployment...`, colors.yellow);
 
   if (deployEnv === 'dev') {
-    // 1. Root .env (dev frontend)
-    updateEnvFile(path.resolve(ROOT_DIR, '.env'), {
-      PORT: webPort,
-      WEB_PORT: webPort,
-      API_PORT: apiPort,
-      ADMIN_PORT: adminPort,
-      EDITOR_PORT: editorPort,
-      SUPERADMIN_PORT: superadminPort,
+    // 1. Root .env
+    const rootEnvUpdates = {
       TARGET_DOMAIN: domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain,
-      NEXT_PUBLIC_API_URL: apiUrl,
-      NEXT_PUBLIC_ADMIN_URL: adminUrl,
-      NEXT_PUBLIC_EDITOR_URL: editorUrl
+      ALLOWED_ORIGINS: allowedOrigins
+    };
+    enabledServices.forEach(s => {
+      rootEnvUpdates[`${s.prefix}_PORT`] = s.port;
+      rootEnvUpdates[`${s.prefix}_URL`] = s.publicUrl;
+      if (s.isApex) rootEnvUpdates.PORT = s.port;
     });
+    if (apiUrl) rootEnvUpdates.NEXT_PUBLIC_API_URL = apiUrl;
+    if (adminUrl) rootEnvUpdates.NEXT_PUBLIC_ADMIN_URL = adminUrl;
+    if (editorUrl) rootEnvUpdates.NEXT_PUBLIC_EDITOR_URL = editorUrl;
+    updateEnvFile(path.resolve(ROOT_DIR, '.env'), rootEnvUpdates);
 
     // 2. phc_express/.env and phc_express/.env.dev
     const expressUpdates = {
