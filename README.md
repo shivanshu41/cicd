@@ -1,4 +1,4 @@
-# PHC Commerce CI/CD & Cloud Infrastructure Automation
+# Dunlin CI/CD & Cloud Infrastructure Automation
 
 A modular, automated CI/CD deployment toolkit and cloud management suite for multi-service Docker Compose stacks, PM2 process supervision, and automated Nginx SSL/domain provisioning.
 
