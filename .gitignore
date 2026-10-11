@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Secrets & Keys
+*.pem
+*.key
+id_rsa
+id_rsa.pub
+
+# Local Environment & Logs
+.env
+.env.*
+!.env.example
+*.log
+npm-debug.log*
+
+# OS Files
+.DS_Store
+Thumbs.db
