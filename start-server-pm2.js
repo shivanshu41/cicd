@@ -277,12 +277,42 @@ async function startPm2DockerService() {
       const composeFilePath = `${CONFIG.remoteDir}/${composeFileName}`;
       const composeArgs = `docker compose -f ${composeFilePath} up ${buildFlag} ${recreateFlag} ${serviceTarget}`.replace(/\s+/g, ' ').trim();
 
-      const webPort = parseInt(cliFlags['web-port'] || getVal('WEB_PORT', 3000), 10);
-      const apiPort = parseInt(cliFlags['api-port'] || getVal('API_PORT', 5000), 10);
-      const adminPort = parseInt(cliFlags['admin-port'] || getVal('ADMIN_PORT', 3001), 10);
-      const editorPort = parseInt(cliFlags['editor-port'] || getVal('EDITOR_PORT', 3002), 10);
-      const superadminPort = parseInt(cliFlags['superadmin-port'] || getVal('SUPERADMIN_PORT', 3003), 10);
-      
+      const standardPorts = {
+        WEB_PORT: 3000,
+        API_PORT: 5000,
+        ADMIN_PORT: 3001,
+        EDITOR_PORT: 3002,
+        SUPERADMIN_PORT: 3003
+      };
+      const envPortEntries = {
+        NODE_ENV: `'${CONFIG.deployEnv === 'prod' ? 'production' : 'development'}'`
+      };
+      Object.entries(standardPorts).forEach(([k, defaultPort]) => {
+        const flagName = k.toLowerCase().replace('_', '-');
+        envPortEntries[k] = `'${parseInt(cliFlags[flagName] || getVal(k, defaultPort), 10)}'`;
+      });
+
+      // Also dynamically collect any custom <NAME>_PORT from cicdEnv or process.env
+      const ignoredPorts = new Set(['SSH', 'DB', 'DATABASE', 'MONGO', 'MONGODB', 'REDIS', 'POSTGRES', 'MYSQL']);
+      const allEnvs = { ...cicdEnv, ...process.env };
+      Object.keys(allEnvs).forEach(rawKey => {
+        const match = rawKey.match(/^([A-Z0-9_]+)_PORT$/i);
+        if (match) {
+          const prefix = match[1].toUpperCase();
+          const envKey = `${prefix}_PORT`;
+          if (!ignoredPorts.has(prefix) && !envPortEntries[envKey]) {
+            const p = parseInt(allEnvs[rawKey], 10);
+            if (!isNaN(p)) {
+              envPortEntries[envKey] = `'${p}'`;
+            }
+          }
+        }
+      });
+
+      const envFormatted = Object.entries(envPortEntries)
+        .map(([k, v]) => `      ${k}: ${v}`)
+        .join(',\n');
+
       const ecosystemPath = `${CONFIG.remoteDir}/ecosystem.config.js`;
       const ecosystemConfig = `
 module.exports = {
@@ -295,12 +325,7 @@ module.exports = {
     watch: false,
     max_memory_restart: '1G',
     env: {
-      NODE_ENV: '${CONFIG.deployEnv === 'prod' ? 'production' : 'development'}',
-      WEB_PORT: '${webPort}',
-      API_PORT: '${apiPort}',
-      ADMIN_PORT: '${adminPort}',
-      EDITOR_PORT: '${editorPort}',
-      SUPERADMIN_PORT: '${superadminPort}'
+${envFormatted}
     }
   }]
 };

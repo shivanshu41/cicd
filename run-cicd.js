@@ -178,6 +178,182 @@ function runCommand(scriptName, args) {
   });
 }
 
+// Dynamically discover all services defined in .env.cicd, process.env, and CLI flags
+function getDiscoveredServices(env = {}, cliFlags = {}) {
+  const serviceMap = new Map();
+
+  const IGNORED_PREFIXES = new Set([
+    'ssh', 'db', 'database', 'mongo', 'mongodb', 'redis', 'postgres', 'mysql',
+    'rabbitmq', 'node', 'deploy', 'remote', 'target', 'domain', 'clean', 'quick',
+    'docker', 'npm', 'pm2', 'ssl', 'certbot', 'git'
+  ]);
+
+  // Default known services (used as metadata defaults or fallback if no services defined)
+  const standardDefaults = {
+    web: { name: 'Storefront', subdomain: 'saasphc', port: 3000, isApex: true, clientMaxBodySize: null, path: '' },
+    api: { name: 'Backend API', subdomain: 'apiphc', port: 5000, isApex: false, clientMaxBodySize: '60M', path: '/api' },
+    admin: { name: 'Admin Portal', subdomain: 'adminphc', port: 3001, isApex: false, clientMaxBodySize: null, path: '' },
+    editor: { name: '3D Editor', subdomain: 'editorphc', port: 3002, isApex: false, clientMaxBodySize: null, path: '' },
+    superadmin: { name: 'Super Admin', subdomain: 'superadminphc', port: 3003, isApex: false, clientMaxBodySize: null, path: '' }
+  };
+
+  const explicitList = cliFlags.services || env.SERVICES || env.SERVICE_LIST;
+
+  if (explicitList) {
+    // 1. User explicitly provided SERVICES list (e.g. "web,api,docs" or "frontend:3000:app,backend:8000:api")
+    explicitList.split(',').map(s => s.trim()).filter(Boolean).forEach(entry => {
+      const parts = entry.split(':');
+      const key = parts[0].trim().toLowerCase();
+      const explicitPort = parts[1] ? parseInt(parts[1].trim(), 10) : null;
+      const explicitSub = parts[2] ? parts[2].trim() : null;
+
+      if (!IGNORED_PREFIXES.has(key)) {
+        const standard = standardDefaults[key] || {};
+        serviceMap.set(key, {
+          key,
+          name: standard.name || (key.charAt(0).toUpperCase() + key.slice(1)),
+          subdomain: explicitSub || standard.subdomain || key,
+          port: explicitPort || standard.port || 8080,
+          isApex: standard.isApex !== undefined ? standard.isApex : (key === 'web' || key === 'frontend'),
+          clientMaxBodySize: standard.clientMaxBodySize || null,
+          path: standard.path || (key === 'api' ? '/api' : '')
+        });
+      }
+    });
+  } else {
+    // 2. Discover from env keys: check if any <NAME>_PORT exists in env
+    const envServiceKeys = new Set();
+    Object.keys(env).forEach(rawKey => {
+      const match = rawKey.match(/^([A-Z0-9_]+)_(PORT|SUBDOMAIN|ENABLED)$/i);
+      if (match) {
+        const key = match[1].toLowerCase();
+        if (!IGNORED_PREFIXES.has(key)) {
+          envServiceKeys.add(key);
+        }
+      }
+    });
+
+    // Also check CLI flags for any --<name>-port
+    Object.keys(cliFlags).forEach(rawKey => {
+      const match = rawKey.match(/^([a-z0-9_-]+)-(port|sub|subdomain|enabled)$/i);
+      if (match) {
+        const key = match[1].toLowerCase().replace(/_/g, '-');
+        if (!IGNORED_PREFIXES.has(key)) {
+          envServiceKeys.add(key);
+        }
+      }
+    });
+
+    if (envServiceKeys.size > 0) {
+      // Discovered specific services from env/CLI!
+      envServiceKeys.forEach(key => {
+        const standard = standardDefaults[key] || {};
+        serviceMap.set(key, {
+          key,
+          name: standard.name || (key.charAt(0).toUpperCase() + key.slice(1)),
+          subdomain: standard.subdomain || key,
+          port: standard.port || 8080,
+          isApex: standard.isApex !== undefined ? standard.isApex : (key === 'web' || key === 'frontend'),
+          clientMaxBodySize: standard.clientMaxBodySize || null,
+          path: standard.path || (key === 'api' ? '/api' : '')
+        });
+      });
+    } else {
+      // No custom services detected anywhere, fall back to standard defaults
+      Object.entries(standardDefaults).forEach(([key, def]) => {
+        serviceMap.set(key, { key, ...def });
+      });
+    }
+
+    // Also scan if any extra services were provided in CLI flags or env that weren't in the initial map
+    Object.keys(env).forEach(rawKey => {
+      const match = rawKey.match(/^([A-Z0-9_]+)_(PORT|SUBDOMAIN|ENABLED)$/i);
+      if (match) {
+        const key = match[1].toLowerCase();
+        if (!IGNORED_PREFIXES.has(key) && !serviceMap.has(key)) {
+          const standard = standardDefaults[key] || {};
+          serviceMap.set(key, {
+            key,
+            name: standard.name || (key.charAt(0).toUpperCase() + key.slice(1)),
+            subdomain: standard.subdomain || key,
+            port: standard.port || 8080,
+            isApex: standard.isApex || false,
+            clientMaxBodySize: standard.clientMaxBodySize || null,
+            path: standard.path || ''
+          });
+        }
+      }
+    });
+
+    Object.keys(cliFlags).forEach(rawKey => {
+      const match = rawKey.match(/^([a-z0-9_-]+)-(port|sub|subdomain|enabled)$/i);
+      if (match) {
+        const key = match[1].toLowerCase();
+        if (!IGNORED_PREFIXES.has(key) && !serviceMap.has(key)) {
+          const standard = standardDefaults[key] || {};
+          serviceMap.set(key, {
+            key,
+            name: standard.name || (key.charAt(0).toUpperCase() + key.slice(1)),
+            subdomain: standard.subdomain || key,
+            port: standard.port || 8080,
+            isApex: standard.isApex || false,
+            clientMaxBodySize: standard.clientMaxBodySize || null,
+            path: standard.path || ''
+          });
+        }
+      }
+    });
+  }
+
+  // Resolve final properties for each discovered service
+  const resolved = [];
+  for (const [key, def] of serviceMap.entries()) {
+    const prefix = key.toUpperCase().replace(/-/g, '_');
+    const flagKey = key.toLowerCase().replace(/_/g, '-');
+
+    // Enabled check
+    const cliEnabled = cliFlags[`${flagKey}-enabled`];
+    const envEnabled = env[`${prefix}_ENABLED`];
+    const enabled = cliEnabled !== undefined
+      ? (cliEnabled === true || cliEnabled === 'true')
+      : (envEnabled !== undefined ? envEnabled !== 'false' : true);
+
+    // Subdomain check
+    const subdomain = cliFlags[`${flagKey}-sub`] || cliFlags[`${flagKey}-subdomain`] || env[`${prefix}_SUBDOMAIN`] || def.subdomain || key;
+
+    // Port check
+    const rawPort = cliFlags[`${flagKey}-port`] || env[`${prefix}_PORT`] || def.port;
+    const port = parseInt(rawPort, 10);
+
+    // Apex check
+    const cliApex = cliFlags[`${flagKey}-apex`] || cliFlags[`${flagKey}-is-apex`];
+    const envApex = env[`${prefix}_IS_APEX`] || env[`${prefix}_APEX`];
+    const isApex = cliApex !== undefined
+      ? (cliApex === true || cliApex === 'true')
+      : (envApex !== undefined ? (envApex === 'true' || envApex === true) : (def.isApex || false));
+
+    // Path check
+    const pathVal = cliFlags[`${flagKey}-path`] || env[`${prefix}_PATH`] || def.path || '';
+
+    // Max body size check
+    const clientMaxBodySize = cliFlags[`${flagKey}-body-size`] || env[`${prefix}_MAX_BODY_SIZE`] || def.clientMaxBodySize || null;
+
+    resolved.push({
+      key,
+      prefix,
+      name: def.name || (key.charAt(0).toUpperCase() + key.slice(1)),
+      enabled,
+      subdomain,
+      port,
+      path: pathVal,
+      isApex,
+      clientMaxBodySize
+    });
+  }
+
+  return resolved;
+}
+
 async function main() {
   const cliFlags = parseArgs();
   const cicdEnv = parseEnvFile(path.resolve(ROOT_DIR, '.env.cicd'));
@@ -209,29 +385,64 @@ async function main() {
   const sshPass = getConf('pass', 'SSH_PASS', '');
   const remoteDir = getConf('dest', 'REMOTE_DIR', cicdEnv.SSH_DEST || `/home/${sshUser}/phc_commerce`);
 
-  // Domain & Subdomain routing
+  // Target Root Domain
   const targetDomain = getConf('target-domain', 'TARGET_DOMAIN', 'dunlin.io');
   const sslEmail = getConf('email', 'SSL_EMAIL', `admin@${targetDomain}`);
 
-  const webEnabled = getConf('web-enabled', 'WEB_ENABLED', 'true') !== 'false';
-  const webSub = getConf('web-sub', 'WEB_SUBDOMAIN', 'saasphc');
-  const webPort = parseInt(getConf('web-port', 'WEB_PORT', 3000), 10);
+  // Dynamic Service Discovery from .env.cicd and CLI
+  const services = getDiscoveredServices(cicdEnv, cliFlags);
+  const enabledServices = services.filter(s => s.enabled);
 
-  const apiEnabled = getConf('api-enabled', 'API_ENABLED', 'true') !== 'false';
-  const apiSub = getConf('api-sub', 'API_SUBDOMAIN', 'apiphc');
-  const apiPort = parseInt(getConf('api-port', 'API_PORT', 5000), 10);
+  // Calculate dynamic URLs for each enabled service
+  enabledServices.forEach(s => {
+    const servicePath = s.path || '';
+    if (domainMode === 'free') {
+      s.publicUrl = `https://${s.subdomain}-${sshHost}.sslip.io${servicePath}`;
+    } else {
+      const hostPart = (s.isApex && !cliFlags['no-apex']) ? targetDomain : `${s.subdomain}.${targetDomain}`;
+      s.publicUrl = `https://${hostPart}${servicePath}`;
+    }
+  });
 
-  const adminEnabled = getConf('admin-enabled', 'ADMIN_ENABLED', 'true') !== 'false';
-  const adminSub = getConf('admin-sub', 'ADMIN_SUBDOMAIN', 'adminphc');
-  const adminPort = parseInt(getConf('admin-port', 'ADMIN_PORT', 3001), 10);
+  const webSvc = services.find(s => s.key === 'web' || s.key === 'frontend' || s.key === 'app') || { port: 3000, publicUrl: '', enabled: false };
+  const apiSvc = services.find(s => s.key === 'api' || s.key === 'backend' || s.key === 'server') || { port: 5000, publicUrl: '', enabled: false };
+  const adminSvc = services.find(s => s.key === 'admin' || s.key === 'dashboard') || { port: 3001, publicUrl: '', enabled: false };
+  const editorSvc = services.find(s => s.key === 'editor') || { port: 3002, publicUrl: '', enabled: false };
+  const superadminSvc = services.find(s => s.key === 'superadmin') || { port: 3003, publicUrl: '', enabled: false };
 
-  const editorEnabled = getConf('editor-enabled', 'EDITOR_ENABLED', 'true') !== 'false';
-  const editorSub = getConf('editor-sub', 'EDITOR_SUBDOMAIN', 'editorphc');
-  const editorPort = parseInt(getConf('editor-port', 'EDITOR_PORT', 3002), 10);
+  const webPort = webSvc.port;
+  const apiPort = apiSvc.port;
+  const adminPort = adminSvc.port;
+  const editorPort = editorSvc.port;
+  const superadminPort = superadminSvc.port;
 
-  const superadminEnabled = getConf('superadmin-enabled', 'SUPERADMIN_ENABLED', 'true') !== 'false';
-  const superadminSub = getConf('superadmin-sub', 'SUPERADMIN_SUBDOMAIN', 'superadminphc');
-  const superadminPort = parseInt(getConf('superadmin-port', 'SUPERADMIN_PORT', 3003), 10);
+  const webEnabled = webSvc.enabled;
+  const apiEnabled = apiSvc.enabled;
+  const adminEnabled = adminSvc.enabled;
+  const editorEnabled = editorSvc.enabled;
+  const superadminEnabled = superadminSvc.enabled;
+
+  const storeUrl = webSvc.publicUrl;
+  const apiUrl = apiSvc.publicUrl;
+  const adminUrl = adminSvc.publicUrl;
+  const editorUrl = editorSvc.publicUrl;
+  const superadminUrl = superadminSvc.publicUrl;
+  const apiBase = apiUrl ? apiUrl.replace(/\/api$/, '') : '';
+
+  // Dynamic CORS Allowed Origins covering all enabled service domains + free sslip domains + localhost
+  const corsSet = new Set();
+  enabledServices.forEach(s => {
+    corsSet.add(`https://${s.subdomain}.${targetDomain}`);
+    corsSet.add(`https://${s.subdomain}-${sshHost}.sslip.io`);
+    if (s.isApex) {
+      corsSet.add(`https://${targetDomain}`);
+      corsSet.add(`https://www.${targetDomain}`);
+    }
+    corsSet.add(`http://localhost:${s.port}`);
+  });
+  corsSet.add('http://localhost:3000');
+  corsSet.add('http://localhost:5173');
+  const allowedOrigins = Array.from(corsSet).join(',');
 
   // Execution switches
   const cleanDeploy = cliFlags.clean !== undefined ? (cliFlags.clean === true || cliFlags.clean === 'true') : (getConf('clean', 'CLEAN_DEPLOY', 'true') === 'true');
@@ -241,45 +452,8 @@ async function main() {
   const dryRun = cliFlags['dry-run'] === true || cliFlags['dry-run'] === 'true';
   const syncOnly = cliFlags['sync-only'] === true || cliFlags['sync-only'] === 'true';
 
-  // Calculate dynamic URLs
-  let storeUrl, apiUrl, adminUrl, editorUrl, superadminUrl;
-  if (domainMode === 'free') {
-    storeUrl = `https://${webSub}-${sshHost}.sslip.io`;
-    apiUrl = `https://${apiSub}-${sshHost}.sslip.io/api`;
-    adminUrl = `https://${adminSub}-${sshHost}.sslip.io`;
-    editorUrl = `https://${editorSub}-${sshHost}.sslip.io`;
-    superadminUrl = `https://${superadminSub}-${sshHost}.sslip.io`;
-  } else {
-    storeUrl = `https://${webSub}.${targetDomain}`;
-    apiUrl = `https://${apiSub}.${targetDomain}/api`;
-    adminUrl = `https://${adminSub}.${targetDomain}`;
-    editorUrl = `https://${editorSub}.${targetDomain}`;
-    superadminUrl = `https://${superadminSub}.${targetDomain}`;
-  }
-
-  const apiBase = apiUrl.replace(/\/api$/, '');
-
-  // Comprehensive CORS allowed origins covering both custom domain, free domain fallback, and localhost
-  const allowedOrigins = [
-    `https://${webSub}.${targetDomain}`,
-    `https://${targetDomain}`,
-    `https://www.${targetDomain}`,
-    `https://${adminSub}.${targetDomain}`,
-    `https://${editorSub}.${targetDomain}`,
-    `https://${superadminSub}.${targetDomain}`,
-    `https://${webSub}-${sshHost}.sslip.io`,
-    `https://${adminSub}-${sshHost}.sslip.io`,
-    `https://${editorSub}-${sshHost}.sslip.io`,
-    `https://${superadminSub}-${sshHost}.sslip.io`,
-    'http://localhost:3000',
-    'http://localhost:3001',
-    'http://localhost:3002',
-    'http://localhost:3003',
-    'http://localhost:5173'
-  ].join(',');
-
   console.log(`\n${colors.cyan}${colors.bright}==============================================================================${colors.reset}`);
-  console.log(`${colors.cyan}${colors.bright}               PHC COMMERCE CI/CD PIPELINE ORCHESTRATOR                       ${colors.reset}`);
+  console.log(`${colors.cyan}${colors.bright}               DUNLIN CI/CD PIPELINE ORCHESTRATOR                             ${colors.reset}`);
   console.log(`${colors.cyan}${colors.bright}==============================================================================${colors.reset}\n`);
 
   console.log(`  ${colors.bright}Deployment Target:${colors.reset}    ${sshUser}@${sshHost}:${sshPort}`);
@@ -289,12 +463,11 @@ async function main() {
   console.log(`  ${colors.bright}Clean Deploy:${colors.reset}         ${cleanDeploy ? 'YES' : 'NO'}`);
   console.log(`  ${colors.bright}Docker Build:${colors.reset}         ${dockerBuild ? 'YES (--build)' : 'NO'}`);
   console.log(`  ${colors.bright}Provision SSL:${colors.reset}        ${setupSsl ? 'YES' : 'NO'}`);
-  console.log(`\n  ${colors.bright}Configured Services & Port Routing:${colors.reset}`);
-  if (webEnabled)        console.log(`    - 🌐 Storefront:    ${colors.green}${storeUrl}${colors.reset} -> http://127.0.0.1:${webPort}`);
-  if (apiEnabled)        console.log(`    - ⚙️  Backend API:   ${colors.green}${apiUrl}${colors.reset} -> http://127.0.0.1:${apiPort}`);
-  if (adminEnabled)      console.log(`    - 📊 Admin Portal:  ${colors.green}${adminUrl}${colors.reset} -> http://127.0.0.1:${adminPort}`);
-  if (editorEnabled)     console.log(`    - 🎨 3D Editor:     ${colors.green}${editorUrl}${colors.reset} -> http://127.0.0.1:${editorPort}`);
-  if (superadminEnabled) console.log(`    - 🛡️  Super Admin:   ${colors.green}${superadminUrl}${colors.reset} -> http://127.0.0.1:${superadminPort}`);
+  console.log(`\n  ${colors.bright}Dynamically Configured Services & Port Routing (${enabledServices.length} active):${colors.reset}`);
+  enabledServices.forEach(s => {
+    const icon = s.key === 'web' ? '🌐' : s.key === 'api' ? '⚙️ ' : s.key === 'admin' ? '📊' : s.key === 'editor' ? '🎨' : s.key === 'superadmin' ? '🛡️ ' : '📦';
+    console.log(`    - ${icon} ${s.name.padEnd(16)}: ${colors.green}${s.publicUrl}${colors.reset} -> http://127.0.0.1:${s.port}`);
+  });
   console.log('');
 
   if (dryRun) {
@@ -458,16 +631,16 @@ async function main() {
       `--port=${sshPort}`,
       `--dest=${remoteDir}`,
       `--env=${deployEnv}`,
-      `--file=${deployEnv === 'dev' ? 'docker-compose.yml' : 'docker-compose.prod.yml'}`,
-      `--web-port=${webPort}`,
-      `--api-port=${apiPort}`,
-      `--admin-port=${adminPort}`,
-      `--editor-port=${editorPort}`,
-      `--superadmin-port=${superadminPort}`
+      `--file=${deployEnv === 'dev' ? 'docker-compose.yml' : 'docker-compose.prod.yml'}`
     ];
     if (sshKey) serverArgs.push(`--key=${sshKey}`);
     if (sshPass) serverArgs.push(`--pass=${sshPass}`);
     if (dockerBuild) serverArgs.push('--build');
+
+    // Dynamically forward all discovered service ports to PM2 server manager
+    enabledServices.forEach(s => {
+      serverArgs.push(`--${s.key}-port=${s.port}`);
+    });
 
     await runCommand('start-server-pm2.js', serverArgs);
   }
@@ -483,22 +656,7 @@ async function main() {
     const sslArgs = [
       `--host=${sshHost}`,
       `--user=${sshUser}`,
-      `--port=${sshPort}`,
-      `--web-enabled=${webEnabled}`,
-      `--web-sub=${webSub}`,
-      `--web-port=${webPort}`,
-      `--api-enabled=${apiEnabled}`,
-      `--api-sub=${apiSub}`,
-      `--api-port=${apiPort}`,
-      `--admin-enabled=${adminEnabled}`,
-      `--admin-sub=${adminSub}`,
-      `--admin-port=${adminPort}`,
-      `--editor-enabled=${editorEnabled}`,
-      `--editor-sub=${editorSub}`,
-      `--editor-port=${editorPort}`,
-      `--superadmin-enabled=${superadminEnabled}`,
-      `--superadmin-sub=${superadminSub}`,
-      `--superadmin-port=${superadminPort}`
+      `--port=${sshPort}`
     ];
     if (sshKey) sslArgs.push(`--key=${sshKey}`);
     if (sshPass) sslArgs.push(`--pass=${sshPass}`);
@@ -509,6 +667,17 @@ async function main() {
       sslArgs.push(`--target-domain=${targetDomain}`);
       sslArgs.push(`--email=${sslEmail}`);
     }
+
+    // Dynamically forward all discovered services to SSL & reverse proxy manager
+    sslArgs.push(`--services=${enabledServices.map(s => s.key).join(',')}`);
+    enabledServices.forEach(s => {
+      sslArgs.push(`--${s.key}-port=${s.port}`);
+      sslArgs.push(`--${s.key}-sub=${s.subdomain}`);
+      sslArgs.push(`--${s.key}-enabled=true`);
+      if (s.isApex) sslArgs.push(`--${s.key}-apex=true`);
+      if (s.path) sslArgs.push(`--${s.key}-path=${s.path}`);
+      if (s.clientMaxBodySize) sslArgs.push(`--${s.key}-body-size=${s.clientMaxBodySize}`);
+    });
 
     await runCommand('setup-ssl-domain.js', sslArgs);
   }
@@ -522,12 +691,11 @@ async function main() {
   console.log(`  ${colors.bright}Deployed Environment:${colors.reset}  ${deployEnv.toUpperCase()}`);
   console.log(`  ${colors.bright}Deployed Mode:${colors.reset}         ${domainMode.toUpperCase()}`);
   console.log(`  ${colors.bright}Target Server:${colors.reset}         ${sshUser}@${sshHost}`);
-  console.log(`\n  ${colors.bright}Active Service URLs & Host Ports:${colors.reset}`);
-  if (webEnabled)        console.log(`    - 🌐 Storefront:   ${colors.cyan}${storeUrl}${colors.reset} (Port ${webPort})`);
-  if (apiEnabled)        console.log(`    - ⚙️  Backend API:  ${colors.cyan}${apiUrl}${colors.reset} (Port ${apiPort})`);
-  if (adminEnabled)      console.log(`    - 📊 Admin Portal: ${colors.cyan}${adminUrl}${colors.reset} (Port ${adminPort})`);
-  if (editorEnabled)     console.log(`    - 🎨 3D Editor:    ${colors.cyan}${editorUrl}${colors.reset} (Port ${editorPort})`);
-  if (superadminEnabled) console.log(`    - 🛡️  Super Admin:  ${colors.cyan}${superadminUrl}${colors.reset} (Port ${superadminPort})`);
+  console.log(`\n  ${colors.bright}Active Service URLs & Host Ports (${enabledServices.length} total):${colors.reset}`);
+  enabledServices.forEach(s => {
+    const icon = s.key === 'web' ? '🌐' : s.key === 'api' ? '⚙️ ' : s.key === 'admin' ? '📊' : s.key === 'editor' ? '🎨' : s.key === 'superadmin' ? '🛡️ ' : '📦';
+    console.log(`    - ${icon} ${s.name.padEnd(16)}: ${colors.cyan}${s.publicUrl}${colors.reset} (Port ${s.port})`);
+  });
   console.log('');
 }
 

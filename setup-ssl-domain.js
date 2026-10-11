@@ -114,6 +114,181 @@ function loadEnvFiles() {
   return merged;
 }
 
+function getDiscoveredServices(env = {}, cliFlags = {}) {
+  const serviceMap = new Map();
+
+  const IGNORED_PREFIXES = new Set([
+    'ssh', 'db', 'database', 'mongo', 'mongodb', 'redis', 'postgres', 'mysql',
+    'rabbitmq', 'node', 'deploy', 'remote', 'target', 'domain', 'clean', 'quick',
+    'docker', 'npm', 'pm2', 'ssl', 'certbot', 'git'
+  ]);
+
+  // Default known services (used as metadata defaults or fallback if no services defined)
+  const standardDefaults = {
+    web: { name: 'Storefront', subdomain: 'saasphc', port: 3000, isApex: true, clientMaxBodySize: null, path: '' },
+    api: { name: 'Backend API', subdomain: 'apiphc', port: 5000, isApex: false, clientMaxBodySize: '60M', path: '/api' },
+    admin: { name: 'Admin Portal', subdomain: 'adminphc', port: 3001, isApex: false, clientMaxBodySize: null, path: '' },
+    editor: { name: '3D Editor', subdomain: 'editorphc', port: 3002, isApex: false, clientMaxBodySize: null, path: '' },
+    superadmin: { name: 'Super Admin', subdomain: 'superadminphc', port: 3003, isApex: false, clientMaxBodySize: null, path: '' }
+  };
+
+  const explicitList = cliFlags.services || env.SERVICES || env.SERVICE_LIST;
+
+  if (explicitList) {
+    // 1. User explicitly provided SERVICES list (e.g. "web,api,docs" or "frontend:3000:app,backend:8000:api")
+    explicitList.split(',').map(s => s.trim()).filter(Boolean).forEach(entry => {
+      const parts = entry.split(':');
+      const key = parts[0].trim().toLowerCase();
+      const explicitPort = parts[1] ? parseInt(parts[1].trim(), 10) : null;
+      const explicitSub = parts[2] ? parts[2].trim() : null;
+
+      if (!IGNORED_PREFIXES.has(key)) {
+        const standard = standardDefaults[key] || {};
+        serviceMap.set(key, {
+          key,
+          name: standard.name || (key.charAt(0).toUpperCase() + key.slice(1)),
+          subdomain: explicitSub || standard.subdomain || key,
+          port: explicitPort || standard.port || 8080,
+          isApex: standard.isApex !== undefined ? standard.isApex : (key === 'web' || key === 'frontend'),
+          clientMaxBodySize: standard.clientMaxBodySize || null,
+          path: standard.path || (key === 'api' ? '/api' : '')
+        });
+      }
+    });
+  } else {
+    // 2. Discover from env keys: check if any <NAME>_PORT exists in env
+    const envServiceKeys = new Set();
+    Object.keys(env).forEach(rawKey => {
+      const match = rawKey.match(/^([A-Z0-9_]+)_(PORT|SUBDOMAIN|ENABLED)$/i);
+      if (match) {
+        const key = match[1].toLowerCase();
+        if (!IGNORED_PREFIXES.has(key)) {
+          envServiceKeys.add(key);
+        }
+      }
+    });
+
+    // Also check CLI flags for any --<name>-port
+    Object.keys(cliFlags).forEach(rawKey => {
+      const match = rawKey.match(/^([a-z0-9_-]+)-(port|sub|subdomain|enabled)$/i);
+      if (match) {
+        const key = match[1].toLowerCase().replace(/_/g, '-');
+        if (!IGNORED_PREFIXES.has(key)) {
+          envServiceKeys.add(key);
+        }
+      }
+    });
+
+    if (envServiceKeys.size > 0) {
+      // Discovered specific services from env/CLI!
+      envServiceKeys.forEach(key => {
+        const standard = standardDefaults[key] || {};
+        serviceMap.set(key, {
+          key,
+          name: standard.name || (key.charAt(0).toUpperCase() + key.slice(1)),
+          subdomain: standard.subdomain || key,
+          port: standard.port || 8080,
+          isApex: standard.isApex !== undefined ? standard.isApex : (key === 'web' || key === 'frontend'),
+          clientMaxBodySize: standard.clientMaxBodySize || null,
+          path: standard.path || (key === 'api' ? '/api' : '')
+        });
+      });
+    } else {
+      // No custom services detected anywhere, fall back to standard defaults
+      Object.entries(standardDefaults).forEach(([key, def]) => {
+        serviceMap.set(key, { key, ...def });
+      });
+    }
+
+    // Also scan if any extra services were provided in CLI flags or env that weren't in the initial map
+    Object.keys(env).forEach(rawKey => {
+      const match = rawKey.match(/^([A-Z0-9_]+)_(PORT|SUBDOMAIN|ENABLED)$/i);
+      if (match) {
+        const key = match[1].toLowerCase();
+        if (!IGNORED_PREFIXES.has(key) && !serviceMap.has(key)) {
+          const standard = standardDefaults[key] || {};
+          serviceMap.set(key, {
+            key,
+            name: standard.name || (key.charAt(0).toUpperCase() + key.slice(1)),
+            subdomain: standard.subdomain || key,
+            port: standard.port || 8080,
+            isApex: standard.isApex || false,
+            clientMaxBodySize: standard.clientMaxBodySize || null,
+            path: standard.path || ''
+          });
+        }
+      }
+    });
+
+    Object.keys(cliFlags).forEach(rawKey => {
+      const match = rawKey.match(/^([a-z0-9_-]+)-(port|sub|subdomain|enabled)$/i);
+      if (match) {
+        const key = match[1].toLowerCase();
+        if (!IGNORED_PREFIXES.has(key) && !serviceMap.has(key)) {
+          const standard = standardDefaults[key] || {};
+          serviceMap.set(key, {
+            key,
+            name: standard.name || (key.charAt(0).toUpperCase() + key.slice(1)),
+            subdomain: standard.subdomain || key,
+            port: standard.port || 8080,
+            isApex: standard.isApex || false,
+            clientMaxBodySize: standard.clientMaxBodySize || null,
+            path: standard.path || ''
+          });
+        }
+      }
+    });
+  }
+
+  // Resolve final properties for each discovered service
+  const resolved = [];
+  for (const [key, def] of serviceMap.entries()) {
+    const prefix = key.toUpperCase().replace(/-/g, '_');
+    const flagKey = key.toLowerCase().replace(/_/g, '-');
+
+    // Enabled check
+    const cliEnabled = cliFlags[`${flagKey}-enabled`];
+    const envEnabled = env[`${prefix}_ENABLED`];
+    const enabled = cliEnabled !== undefined
+      ? (cliEnabled === true || cliEnabled === 'true')
+      : (envEnabled !== undefined ? envEnabled !== 'false' : true);
+
+    // Subdomain check
+    const subdomain = cliFlags[`${flagKey}-sub`] || cliFlags[`${flagKey}-subdomain`] || env[`${prefix}_SUBDOMAIN`] || def.subdomain || key;
+
+    // Port check
+    const rawPort = cliFlags[`${flagKey}-port`] || env[`${prefix}_PORT`] || def.port;
+    const port = parseInt(rawPort, 10);
+
+    // Apex check
+    const cliApex = cliFlags[`${flagKey}-apex`] || cliFlags[`${flagKey}-is-apex`];
+    const envApex = env[`${prefix}_IS_APEX`] || env[`${prefix}_APEX`];
+    const isApex = cliApex !== undefined
+      ? (cliApex === true || cliApex === 'true')
+      : (envApex !== undefined ? (envApex === 'true' || envApex === true) : (def.isApex || false));
+
+    // Path check
+    const pathVal = cliFlags[`${flagKey}-path`] || env[`${prefix}_PATH`] || def.path || '';
+
+    // Max body size check
+    const clientMaxBodySize = cliFlags[`${flagKey}-body-size`] || env[`${prefix}_MAX_BODY_SIZE`] || def.clientMaxBodySize || null;
+
+    resolved.push({
+      key,
+      prefix,
+      name: def.name || (key.charAt(0).toUpperCase() + key.slice(1)),
+      enabled,
+      subdomain,
+      port,
+      path: pathVal,
+      isApex,
+      clientMaxBodySize
+    });
+  }
+
+  return resolved;
+}
+
 const fileEnv = loadEnvFiles();
 const getEnv = (key) => process.env[key] || fileEnv[key];
 
@@ -317,53 +492,7 @@ async function startSslDomainSetup() {
 
 
 
-      const services = [
-        {
-          name: 'Storefront',
-          key: 'web',
-          enabled: CONFIG.webEnabled,
-          subdomain: CONFIG.webSubdomain,
-          port: CONFIG.webPort,
-          isApex: true,
-          clientMaxBodySize: null
-        },
-        {
-          name: 'API Backend',
-          key: 'api',
-          enabled: CONFIG.apiEnabled,
-          subdomain: CONFIG.apiSubdomain,
-          port: CONFIG.apiPort,
-          isApex: false,
-          clientMaxBodySize: '60M'
-        },
-        {
-          name: 'Admin Dashboard',
-          key: 'admin',
-          enabled: CONFIG.adminEnabled,
-          subdomain: CONFIG.adminSubdomain,
-          port: CONFIG.adminPort,
-          isApex: false,
-          clientMaxBodySize: null
-        },
-        {
-          name: '3D Editor',
-          key: 'editor',
-          enabled: CONFIG.editorEnabled,
-          subdomain: CONFIG.editorSubdomain,
-          port: CONFIG.editorPort,
-          isApex: false,
-          clientMaxBodySize: null
-        },
-        {
-          name: 'Super Admin',
-          key: 'superadmin',
-          enabled: CONFIG.superadminEnabled,
-          subdomain: CONFIG.superadminSubdomain,
-          port: CONFIG.superadminPort,
-          isApex: false,
-          clientMaxBodySize: null
-        }
-      ].filter(s => s.enabled);
+      const services = getDiscoveredServices(fileEnv, cliFlags).filter(s => s.enabled);
 
       if (services.length === 0) {
         throw new Error('No microservices are enabled for SSL and reverse proxy configuration.');
@@ -410,11 +539,14 @@ ${bodyLimitHeader}
 
       const nginxConfig = serverBlocks.join('\n');
       const b64Config = Buffer.from(nginxConfig).toString('base64');
-      const confPath = '/etc/nginx/sites-available/phc_commerce.conf';
+      const appName = fileEnv.APP_NAME || fileEnv.PM2_NAME || 'dunlin_app';
+      const confName = appName.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+      const confPath = `/etc/nginx/sites-available/${confName}.conf`;
+      const enabledPath = `/etc/nginx/sites-enabled/${confName}.conf`;
 
-      log('NGINX', 'Deploying dynamic Nginx reverse proxy configuration...', colors.yellow);
+      log('NGINX', `Deploying dynamic Nginx reverse proxy configuration (${confName}.conf)...`, colors.yellow);
       await execRemote(conn, `echo "${b64Config}" | base64 -d | sudo tee ${confPath} > /dev/null`);
-      await execRemote(conn, `sudo ln -sf ${confPath} /etc/nginx/sites-enabled/phc_commerce.conf`);
+      await execRemote(conn, `sudo ln -sf ${confPath} ${enabledPath}`);
       await execRemote(conn, 'sudo rm -f /etc/nginx/sites-enabled/default || true');
       await execRemote(conn, 'sudo nginx -t && sudo systemctl reload nginx');
 
