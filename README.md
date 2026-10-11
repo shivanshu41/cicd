@@ -104,58 +104,26 @@ SSH_PASS=
 REMOTE_DIR=/home/ubuntu/my_project
 
 # ------------------------------------------------------------------------------
-# 4. MICROSERVICES & PORT ROUTING CONFIGURATION (DYNAMIC N SERVICES & PORTS)
+# 4. MICROSERVICES & PORT ROUTING CONFIGURATION (ADVANCED DISCOVERY)
 # ------------------------------------------------------------------------------
-# Dunlin CI/CD dynamically discovers, routes, and provisions SSL for ANY number of
-# services with ANY arbitrary names and host ports!
+# Dunlin CI/CD discovers microservices without memorizing verbose naming conventions:
 #
-# Option A: Explicit list (recommended for multi-service repos):
-#   SERVICES=frontend:3000:app,backend:8000:api,payments:8081:pay,analytics:9000:analytics
-#   Or standard list:
-#   SERVICES=web,api,admin,editor,superadmin
-#
-# Option B: Declarative per-service variables:
-#   <NAME>_ENABLED=true
-#   <NAME>_PORT=<port>
-#   <NAME>_SUBDOMAIN=<subdomain>
-#   <NAME>_IS_APEX=true/false        (routes root domain to this service)
-#   <NAME>_PATH=/api                 (optional path prefix, e.g. /api for backend)
-#   <NAME>_MAX_BODY_SIZE=60M         (optional Nginx client_max_body_size)
+# Primary Method: Dedicated JSON Config (cicd.services.json)
+#   Define your services cleanly with self-explanatory fields: service, port, subdomain
+#   Example cicd.services.json in repo root:
+#   [
+#     { "service": "web", "port": 3000, "subdomain": "saasphc", "isApex": true },
+#     { "service": "api", "port": 5000, "subdomain": "apiphc", "path": "/api" },
+#     { "service": "billing", "port": 8080, "subdomain": "billing" }
+#   ]
+SERVICES_FILE=cicd.services.json
 
-SERVICES=web,api,admin,editor,superadmin
+# Secondary Method: Zero-Config Auto-Discovery from docker-compose.yml
+#   If SERVICES_FILE is not provided, the pipeline automatically parses
+#   docker-compose.yml, extracting all active services and exposed host ports!
 
-# Storefront / Customer Landing (Next.js)
-WEB_ENABLED=true
-WEB_SUBDOMAIN=saasphc
-WEB_PORT=3000
-WEB_IS_APEX=true
-
-# REST API & Backend (Express)
-API_ENABLED=true
-API_SUBDOMAIN=apiphc
-API_PORT=5000
-API_PATH=/api
-API_MAX_BODY_SIZE=60M
-
-# Admin Dashboard (Vite / React)
-ADMIN_ENABLED=true
-ADMIN_SUBDOMAIN=adminphc
-ADMIN_PORT=3001
-
-# 3D Babylon / WebGL Editor
-EDITOR_ENABLED=true
-EDITOR_SUBDOMAIN=editorphc
-EDITOR_PORT=3002
-
-# Platform Super Admin Portal
-SUPERADMIN_ENABLED=true
-SUPERADMIN_SUBDOMAIN=superadminphc
-SUPERADMIN_PORT=3003
-
-# Custom N-th Service Example (unlimited):
-# DOCS_ENABLED=true
-# DOCS_SUBDOMAIN=docs
-# DOCS_PORT=8080
+# Optional Shorthand Override (CLI or inline env):
+# SERVICES=web:3000@saasphc, api:5000@apiphc, billing:8080@billing
 
 # ------------------------------------------------------------------------------
 # 5. PIPELINE EXECUTION OPTIONS
