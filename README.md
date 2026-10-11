@@ -6,48 +6,6 @@ Repository: [https://github.com/shivanshu41/cicd.git](https://github.com/shivans
 
 ---
 
-## Including This Submodule in Host Projects
-
-When cloning the parent repository (e.g. `phc_commerce`), Git does not automatically pull submodule files by default unless specified. Use one of the options below:
-
-### 1. Initial Clone with Submodules (Recommended)
-Clone the parent repository along with this submodule in a single command:
-```bash
-git clone --recurse-submodules https://github.com/shivanshu41/phc_commerce.git
-```
-
-### 2. If the Root Repo is Already Cloned
-If you already ran a standard `git clone` and the `scripts/` folder is empty, initialize and fetch the submodule files:
-```bash
-git submodule update --init --recursive
-```
-*Or via npm script:*
-```bash
-npm run submodule:init
-```
-
-### 3. Pulling Latest Submodule Updates
-To pull the newest updates pushed to this `cicd` repo:
-```bash
-git submodule update --remote --merge
-```
-*Or via npm script:*
-```bash
-npm run submodule:update
-```
-
-### 4. GitHub Actions & Automated CI/CD Workflows
-If checking out code in GitHub Actions, enable the `submodules` parameter:
-```yaml
-- name: Checkout Repository with Submodules
-  uses: actions/checkout@v4
-  with:
-    submodules: recursive
-    token: ${{ secrets.GITHUB_TOKEN }}
-```
-
----
-
 ## Architecture Overview
 
 ```
@@ -64,68 +22,217 @@ scripts/
 
 ---
 
-## Core Pipeline Workflow
+## How to Enable Dunlin CI/CD in Any Main Repository
 
-### 1. Unified Pipeline Orchestrator (`run-cicd.js`)
-Coordinates the entire deployment end-to-end:
-1. Reads configuration from `.env.cicd` (with CLI flag overrides).
-2. Dynamically calculates service endpoints (`saasphc`, `apiphc`, `adminphc`, `editorphc`, `superadminphc`) and CORS rules based on `DOMAIN_MODE` (`domain` vs `free`).
-3. Synchronizes environment files across frontend, backend, admin, and editor without touching production files.
-4. Invokes `upload-to-server.js` with remote credentials.
-5. Invokes `start-server-pm2.js` to build and launch containers with dynamic port bindings.
-6. Invokes `setup-ssl-domain.js` to configure Nginx and Let's Encrypt certificates.
+Follow this step-by-step setup to integrate this CI/CD automation into your own project:
 
-### 2. High-Speed Upload (`upload-to-server.js`)
-- Streams repository files directly into remote `tar` over an SSH connection (~7.5 MB/s).
-- Excludes `node_modules`, `.git`, `.next`, cache, and binary artifacts.
-- Supports `--clean` (fresh redeployment) and `--quick` (incremental change sync).
+### Step 1: Add the CI/CD Submodule
+From the root of your main project repository, add this repository as a Git submodule:
+```bash
+git submodule add -b main https://github.com/shivanshu41/cicd.git scripts
+```
 
-### 3. Server & Process Manager (`start-server-pm2.js`)
-- Validates remote Docker daemon and PM2 installation.
-- Launches Docker Compose (`docker-compose.yml` for dev or `docker-compose.prod.yml` for prod).
-- Registers and persists containers inside PM2 for auto-restart on system reboots.
-- Injects dynamic service ports (`WEB_PORT`, `API_PORT`, `ADMIN_PORT`, etc.) into the environment.
-
-### 4. Domain & SSL Provisioner (`setup-ssl-domain.js`)
-- Dynamically discovers all enabled microservices and their target host ports.
-- Sets up Nginx reverse proxy routing across all microservices.
-- Provisions SSL certificates via Let's Encrypt (Certbot) for custom domains or free `sslip.io` wildcard DNS.
-- Configures HTTP-to-HTTPS redirection, WebSocket proxies, and rate limiting.
+If someone clones your repository later, they can fetch all submodule scripts using:
+```bash
+git clone --recurse-submodules <YOUR_REPO_URL>
+# Or inside an existing clone:
+git submodule update --init --recursive
+```
 
 ---
 
-## Usage in Host Projects
+### Step 2: Install Prerequisites & Configure `package.json`
+The deployment scripts run locally on Node.js (v18+) and require `ssh2` for SSH/SFTP streaming and remote process management.
 
-Configure your deployment target in `.env.cicd`:
-```bash
+1. **Install `ssh2` as a dev dependency:**
+   ```bash
+   npm install --save-dev ssh2
+   ```
+
+2. **Add CI/CD runner scripts to your host `package.json`:**
+   ```json
+   "scripts": {
+     "cicd": "node scripts/run-cicd.js",
+     "cicd:domain": "node scripts/run-cicd.js --mode=domain",
+     "cicd:free": "node scripts/run-cicd.js --mode=free",
+     "cicd:sync": "node scripts/run-cicd.js --sync-only",
+     "cicd:dry": "node scripts/run-cicd.js --dry-run",
+     "submodule:init": "git submodule update --init --recursive",
+     "submodule:update": "git submodule update --remote --merge"
+   }
+   ```
+
+---
+
+### Step 3: Configure the CI/CD Environment (`.env.cicd`)
+
+Create a `.env.cicd` file in the root directory of your main project. This file serves as the single source of truth for target servers, domain routing modes, and microservice port assignments.
+
+> [!IMPORTANT]
+> Always add `.env.cicd` to your `.gitignore` to prevent sensitive private keys or server credentials from being committed to Git. Create a `.env.cicd.example` template for your team.
+
+```ini
+# ==============================================================================
+# DUNLIN CI/CD ENVIRONMENT CONFIGURATION (.env.cicd)
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. ENVIRONMENT SELECTION
+# ------------------------------------------------------------------------------
+# 'dev'  -> Uses docker-compose.yml with development env files (hot-reload)
+# 'prod' -> Uses docker-compose.prod.yml with production docker env files
 DEPLOY_ENV=dev
+NODE_ENV=development
+
+# ------------------------------------------------------------------------------
+# 2. DOMAIN & ROUTING MODE
+# ------------------------------------------------------------------------------
+# 'domain' -> Uses TARGET_DOMAIN (e.g. saasphc.dunlin.io & apiphc.dunlin.io)
+# 'free'   -> Uses sslip.io wildcard DNS (e.g. saasphc-<IP>.sslip.io)
 DOMAIN_MODE=domain
 TARGET_DOMAIN=dunlin.io
+SSL_EMAIL=admin@dunlin.io
+
+# ------------------------------------------------------------------------------
+# 3. TARGET SERVER & SSH CONNECTION
+# ------------------------------------------------------------------------------
 SSH_HOST=3.86.15.220
+SSH_PORT=22
 SSH_USER=ubuntu
 SSH_KEY_PATH=phc-saas-dev.pem
+SSH_PASS=
+REMOTE_DIR=/home/ubuntu/my_project
 
-# Microservices and Host Port Mapping
+# ------------------------------------------------------------------------------
+# 4. MICROSERVICES & PORT ROUTING CONFIGURATION
+# ------------------------------------------------------------------------------
+# Configure which services are active, their public subdomains, and their target host ports.
+# The pipeline sets up Docker port bindings, environment URLs, and Nginx reverse proxy + SSL accordingly.
+
+# Storefront / Customer Landing (Next.js)
 WEB_ENABLED=true
+WEB_SUBDOMAIN=saasphc
 WEB_PORT=3000
 
+# REST API & Backend (Express)
 API_ENABLED=true
+API_SUBDOMAIN=apiphc
 API_PORT=5000
 
+# Admin Dashboard (Vite / React)
 ADMIN_ENABLED=true
+ADMIN_SUBDOMAIN=adminphc
 ADMIN_PORT=3001
 
+# 3D Babylon / WebGL Editor
 EDITOR_ENABLED=true
+EDITOR_SUBDOMAIN=editorphc
 EDITOR_PORT=3002
 
+# Platform Super Admin Portal
 SUPERADMIN_ENABLED=true
+SUPERADMIN_SUBDOMAIN=superadminphc
 SUPERADMIN_PORT=3003
+
+# ------------------------------------------------------------------------------
+# 5. PIPELINE EXECUTION OPTIONS
+# ------------------------------------------------------------------------------
+CLEAN_DEPLOY=true     # Wipe remote destination directory before extracting new archive
+DOCKER_BUILD=true     # Rebuild Docker images on deploy (--build)
+QUICK_SYNC=false      # Incremental diff upload of modified files only
+SETUP_SSL=true        # Automatically configure Nginx reverse proxy & Certbot SSL certificates
+VERBOSE=false         # Show verbose execution traces
 ```
 
-Run via npm or node:
+---
+
+### Step 4: Target Server Requirements & Firewall Rules
+
+Before running deployments, verify your remote server (EC2 instance, VPS, etc.) meets these prerequisites:
+
+1. **Operating System:** Ubuntu 20.04+ or Debian 11+
+2. **Inbound Firewall / Security Group Ports:**
+   - **Port `22` (SSH):** Required for deployment connection.
+   - **Port `80` (HTTP):** Required for Nginx reverse proxy and Let's Encrypt domain verification.
+   - **Port `443` (HTTPS):** Required for secure SSL/TLS traffic.
+3. **User Permissions:**
+   - The SSH user (e.g., `ubuntu` or `root`) must have `sudo` privileges.
+4. **SSH Key:**
+   - Save your private key file (e.g., `phc-saas-dev.pem`) in the project root or provide its absolute path in `SSH_KEY_PATH`.
+   - On Linux/macOS, ensure proper key permissions: `chmod 400 phc-saas-dev.pem`.
+
+---
+
+### Step 5: Docker Compose File Alignment
+
+In your main repository's `docker-compose.yml` and `docker-compose.prod.yml`:
+
+1. **Parameterize host ports:** Use environment variable defaults so `.env.cicd` can adjust ports dynamically:
+   ```yaml
+   services:
+     web:
+       ports:
+         - "${WEB_PORT:-3000}:3000"
+     api:
+       ports:
+         - "${API_PORT:-5000}:5000"
+     admin:
+       ports:
+         - "${ADMIN_PORT:-3001}:3001"
+     editor:
+       ports:
+         - "${EDITOR_PORT:-3002}:3002"
+   ```
+
+2. **Use `env_file:` directives:** Ingest environment variables dynamically via `env_file:` (e.g. `.env` or `env.docker`) instead of hardcoding service URLs in `environment:`.
+
+---
+
+### Step 6: Running Deployments
+
+Once configured, run your CI/CD pipeline using the npm scripts:
+
+| Command | Description |
+| :--- | :--- |
+| `npm run cicd` | Executes full pipeline using settings defined in `.env.cicd`. |
+| `npm run cicd:dry` | **Dry Run:** Validates configuration and displays calculated URLs and port routing without touching files or connecting to the server. |
+| `npm run cicd:sync` | **Local Sync:** Updates local environment files to match domain mode without deploying. |
+| `npm run cicd:domain` | Forces custom domain mode (`TARGET_DOMAIN`, e.g. `dunlin.io`). |
+| `npm run cicd:free` | Forces free wildcard DNS mode (`<SUBDOMAIN>-<IP>.sslip.io`). |
+| `npm run submodule:init` | Clones and checks out all submodule scripts if missing. |
+| `npm run submodule:update` | Pulls the newest updates from `https://github.com/shivanshu41/cicd.git`. |
+
+You can also pass ad-hoc CLI overrides:
 ```bash
-npm run cicd                # Standard run from .env.cicd
-npm run cicd:domain         # Force custom domain mode
-npm run cicd:free           # Force free domain mode
-npm run cicd -- --dry-run   # Preview configuration
+npm run cicd -- --host=54.210.12.34 --mode=free --clean
 ```
+
+---
+
+## How It Works Under the Hood
+
+The orchestrator executes in four synchronized phases:
+
+```mermaid
+graph TD
+    A[Read .env.cicd] --> B[Phase 1: Environment Sync]
+    B --> C[Phase 2: Streaming Upload]
+    C --> D[Phase 3: Docker & PM2 Manager]
+    D --> E[Phase 4: Dynamic Nginx & SSL]
+    E --> F[Active HTTPS Services]
+```
+
+1. **Phase 1: Environment Synchronization (`run-cicd.js`)**
+   - Calculates public HTTPS URLs and Express CORS `ALLOWED_ORIGINS` for all enabled microservices.
+   - Synchronizes root and microservice `.env` files and Docker env files while keeping production files clean.
+2. **Phase 2: High-Speed Upload (`upload-to-server.js`)**
+   - Packages the project and streams directly into remote `tar` over an SSH connection (~7.5 MB/s).
+   - Automatically excludes `node_modules`, `.git`, `.next`, cache, and temporary files.
+3. **Phase 3: Docker Compose & PM2 Supervisor (`start-server-pm2.js`)**
+   - Validates remote Docker daemon and installs PM2 globally if missing.
+   - Launches `docker compose` with `--build` and registers the stack inside PM2.
+   - Injects dynamic service ports (`WEB_PORT`, `API_PORT`, etc.) into PM2's environment.
+   - Enables server auto-restart on system reboot via `pm2 startup` and `pm2 save`.
+4. **Phase 4: Dynamic Nginx & SSL Provisioning (`setup-ssl-domain.js`)**
+   - Generates Nginx reverse proxy `server` blocks mapping each public domain to its designated local port (`http://127.0.0.1:<PORT>`).
+   - Automatically executes Certbot to register and renew Let's Encrypt TLS/SSL certificates for all enabled domains.
