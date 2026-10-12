@@ -125,7 +125,7 @@ NODE_ENV=production
 PORT=5000
 
 # Database
-MONGODB_URI=mongodb+srv://dunlin:aok4QUdHLX9Okcs2@cluster0.ul7hi.mongodb.net/phc_commerce?retryWrites=true&w=majority&appName=Cluster0
+MONGODB_URI=mongodb+srv://azimpanjwar_db_user:KhfTfmlNuFB0SO74@cluster0.ul7hi.mongodb.net/phc_commerce?retryWrites=true&w=majority&appName=Cluster0
 
 # Super Admin Seed Credentials
 SUPER_ADMIN_EMAIL=superadmin@phcstudio.cloud
