@@ -112,6 +112,11 @@ function parseEnvFile(filePath) {
 
 // Update specific keys in an env file while preserving comments and structure
 function updateEnvFile(filePath, updates) {
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) {
+    return;
+  }
+
   if (!fs.existsSync(filePath)) {
     // If file doesn't exist, create it with updates
     const lines = Object.entries(updates).map(([k, v]) => `${k}=${v}`);
