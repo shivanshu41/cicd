@@ -1,0 +1,21 @@
+{
+  "_comment": "Add these 'scripts' and 'devDependencies' to your host project's package.json",
+  "scripts": {
+    "cicd": "node scripts/run-cicd.js",
+    "cicd:domain": "node scripts/run-cicd.js --mode=domain",
+    "cicd:free": "node scripts/run-cicd.js --mode=free",
+    "cicd:sync": "node scripts/run-cicd.js --sync-only",
+    "cicd:dry": "node scripts/run-cicd.js --dry-run",
+    "upload": "node scripts/upload-to-server.js",
+    "upload:clean": "node scripts/upload-to-server.js --clean",
+    "upload:quick": "node scripts/upload-to-server.js --quick",
+    "server": "node scripts/start-server-pm2.js",
+    "server:build": "node scripts/start-server-pm2.js --build",
+    "setup:ssl": "node scripts/setup-ssl-domain.js",
+    "submodule:init": "git submodule update --init --recursive",
+    "submodule:update": "git submodule update --remote --merge"
+  },
+  "devDependencies": {
+    "ssh2": "^1.17.0"
+  }
+}

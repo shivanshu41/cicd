@@ -1,0 +1,43 @@
+[
+  {
+    "service": "web",
+    "name": "Storefront",
+    "port": 3000,
+    "subdomain": "saasphc",
+    "isApex": false,
+    "enabled": true
+  },
+  {
+    "service": "api",
+    "name": "Backend API",
+    "port": 5000,
+    "subdomain": "apiphc",
+    "path": "/api",
+    "clientMaxBodySize": "60M",
+    "enabled": true
+  },
+  {
+    "service": "admin",
+    "name": "Admin Portal",
+    "port": 3001,
+    "subdomain": "adminphc",
+    "isApex": false,
+    "enabled": true
+  },
+  {
+    "service": "editor",
+    "name": "3D Editor",
+    "port": 3002,
+    "subdomain": "editorphc",
+    "isApex": false,
+    "enabled": true
+  },
+  {
+    "service": "superadmin",
+    "name": "Super Admin",
+    "port": 3003,
+    "subdomain": "superadminphc",
+    "isApex": false,
+    "enabled": true
+  }
+]

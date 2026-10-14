@@ -1,0 +1,95 @@
+// ==============================================================================
+// DUNLIN CI/CD - SERVICES SPECIFICATION SCHEMA & ANNOTATED GUIDE (cicd.services.json)
+// ==============================================================================
+// This file demonstrates every supported property, type, and behavior for defining
+// microservices in Dunlin CI/CD.
+//
+// HOW THE PIPELINE USES THIS FILE:
+// 1. Port Routing: Maps external HTTPS domains to internal host ports via Nginx.
+// 2. SSL Automation: Generates Let's Encrypt certificates for each unique domain.
+// 3. Environment Sync: Calculates and injects public URLs into client app env files.
+// 4. CORS Whitelisting: Computes ALLOWED_ORIGINS covering all active domains.
+// ==============================================================================
+
+[
+  {
+    // [REQUIRED] service (string):
+    // Unique internal service key. Must match the service key in docker-compose.yml.
+    // Normalized to lowercase. Used as the default subdomain and env prefix if omitted.
+    "service": "web",
+
+    // [OPTIONAL] name (string):
+    // Human-friendly title shown in CLI deployment logs and Nginx comments.
+    // Defaults to capitalized service key (e.g. "Web").
+    "name": "Storefront",
+
+    // [REQUIRED] port (integer):
+    // The host port exposed on the server (127.0.0.1:<port>).
+    // Nginx will proxy external HTTPS traffic to this port.
+    // Example: 3000, 5000, 8080.
+    "port": 3000,
+
+    // [REQUIRED] subdomain (string):
+    // The subdomain prefix assigned to this service under your domain.
+    // In Domain Mode:    https://<subdomain>.<TARGET_DOMAIN> (e.g. https://saasphc.dunlin.io)
+    // In Free Mode:      https://<subdomain>-<SSH_HOST>.sslip.io (e.g. https://saasphc-3.86.15.220.sslip.io)
+    "subdomain": "saasphc",
+
+    // [OPTIONAL] isApex (boolean):
+    // When true, this service is also bound directly to the root apex domain (e.g. https://dunlin.io
+    // and https://www.dunlin.io) in addition to its subdomain.
+    // Usually only ONE service should have isApex: true (e.g. landing page / storefront).
+    // Defaults to true for "web", "frontend", or "app", and false for all other services.
+    "isApex": false,
+
+    // [OPTIONAL] enabled (boolean):
+    // Toggles whether this microservice is active in this deployment.
+    // If set to false, Nginx routing and SSL provisioning for this service are skipped.
+    // Defaults to true.
+    "enabled": true
+  },
+  {
+    "service": "api",
+    "name": "Backend API",
+    "port": 5000,
+    "subdomain": "apiphc",
+
+    // [OPTIONAL] path (string):
+    // An optional base path prefix appended to the service's public URL.
+    // Useful for APIs where the public endpoint is https://apiphc.dunlin.io/api.
+    // Defaults to "/api" for "api", and empty string for other services.
+    "path": "/api",
+
+    // [OPTIONAL] clientMaxBodySize (string):
+    // Overrides Nginx's `client_max_body_size` directive for this specific service.
+    // Defaults to "60M" for API services, and uses Nginx default (typically 1M/10M) for others.
+    // Set to e.g. "100M" or "500M" if your service handles large file uploads.
+    "clientMaxBodySize": "60M",
+
+    "enabled": true
+  },
+  {
+    "service": "admin",
+    "name": "Admin Portal",
+    "port": 3001,
+    "subdomain": "adminphc",
+    "isApex": false,
+    "enabled": true
+  },
+  {
+    "service": "editor",
+    "name": "3D Editor",
+    "port": 3002,
+    "subdomain": "editorphc",
+    "isApex": false,
+    "enabled": true
+  },
+  {
+    "service": "superadmin",
+    "name": "Super Admin",
+    "port": 3003,
+    "subdomain": "superadminphc",
+    "isApex": false,
+    "enabled": true
+  }
+]

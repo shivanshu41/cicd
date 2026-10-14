@@ -11,6 +11,8 @@ id_rsa.pub
 .env
 .env.*
 !.env.example
+!samples/**
+!samples/.env*
 *.log
 npm-debug.log*
 

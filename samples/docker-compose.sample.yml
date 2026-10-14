@@ -1,0 +1,91 @@
+# ==============================================================================
+# DUNLIN CI/CD - SAMPLE DOCKER COMPOSE TEMPLATE (docker-compose.sample.yml)
+# ==============================================================================
+# Demonstrates the minimum configuration required for Dunlin CI/CD integration:
+#
+# 1. Parameterized Host Ports:
+#    Use `${<PREFIX>_PORT:-<DEFAULT>}:<CONTAINER_PORT>` syntax.
+#    This allows `.env.cicd` and `cicd.services.json` to dynamically control
+#    port allocation without modifying this compose file!
+#
+# 2. Dynamic Environment Files:
+#    Use `env_file:` directives (e.g. `.env` or `env.docker`).
+#    The CI/CD pipeline synchronizes calculated URLs and CORS ALLOWED_ORIGINS
+#    directly into these env files before spinning up containers.
+#
+# 3. Persistent Volumes:
+#    Define named volumes or host directory mounts for stateful services (logs, uploads, DB).
+# ==============================================================================
+
+services:
+  # ----------------------------------------------------------------------------
+  # Storefront / Frontend Service (Next.js / Vite / React)
+  # ----------------------------------------------------------------------------
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # Port is parameterized: defaults to 3000, but can be overridden by WEB_PORT in .env.cicd
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      PORT: "3000"
+    volumes:
+      - ./:/app
+      - /app/node_modules
+    depends_on:
+      - api
+    restart: unless-stopped
+
+  # ----------------------------------------------------------------------------
+  # Backend API Service (Node.js Express / Python / Go)
+  # ----------------------------------------------------------------------------
+  api:
+    build:
+      context: ./phc_express
+      dockerfile: Dockerfile
+    ports:
+      - "${API_PORT:-5000}:5000"
+    env_file:
+      - ./phc_express/.env
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      PORT: "5000"
+    volumes:
+      - ./phc_express:/app
+      - /app/node_modules
+      - api_uploads:/app/uploads
+      - api_logs:/app/logs
+    restart: unless-stopped
+
+  # ----------------------------------------------------------------------------
+  # Admin Dashboard Service
+  # ----------------------------------------------------------------------------
+  admin:
+    build:
+      context: ./phc_commerce_admin
+      dockerfile: Dockerfile
+    ports:
+      - "${ADMIN_PORT:-3001}:3001"
+    env_file:
+      - ./phc_commerce_admin/.env
+    environment:
+      PORT: "3001"
+    volumes:
+      - ./phc_commerce_admin:/app
+      - /app/node_modules
+    depends_on:
+      - api
+    restart: unless-stopped
+
+# ------------------------------------------------------------------------------
+# Persistent Named Volumes
+# ------------------------------------------------------------------------------
+volumes:
+  api_uploads:
+    driver: local
+  api_logs:
+    driver: local

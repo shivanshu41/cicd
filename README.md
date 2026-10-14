@@ -10,6 +10,12 @@ Repository: [https://github.com/shivanshu41/cicd.git](https://github.com/shivans
 
 ```
 scripts/
+├── samples/                             # Ready-to-use template configs & samples
+│   ├── .env.cicd                        # Master pipeline environment template
+│   ├── cicd.services.json               # Microservice port & routing definition
+│   ├── docker-compose.sample.yml        # Parameterized Docker Compose template
+│   ├── package.sample.json              # NPM scripts and devDependencies snippet
+│   └── README.md                        # Quickstart integration guide
 ├── run-cicd.js                          # Master pipeline orchestrator
 ├── upload-to-server.js                  # High-speed SSH streaming & tar extraction
 ├── start-server-pm2.js                  # Remote Docker Compose stack & PM2 supervision
@@ -64,12 +70,19 @@ The deployment scripts run locally on Node.js (v18+) and require `ssh2` for SSH/
 
 ---
 
-### Step 3: Configure the CI/CD Environment (`.env.cicd`)
+### Step 3: Configure the CI/CD Environment (`.env.cicd` & `cicd.services.json`)
 
-Create a `.env.cicd` file in the root directory of your main project. This file serves as the single source of truth for target servers, domain routing modes, and microservice port assignments.
+Copy the ready-to-use sample configuration files from `scripts/samples/` into your main project root:
+```bash
+# Copy master environment configuration
+cp scripts/samples/.env.cicd .env.cicd
+
+# Copy microservice discovery definition
+cp scripts/samples/cicd.services.json cicd.services.json
+```
 
 > [!IMPORTANT]
-> Always add `.env.cicd` to your `.gitignore` to prevent sensitive private keys or server credentials from being committed to Git. Create a `.env.cicd.example` template for your team.
+> Always add `.env.cicd` to your `.gitignore` to prevent sensitive private keys or server credentials from being committed to Git. Keep `.env.cicd.example` committed as a reference for your team.
 
 ```ini
 # ==============================================================================
