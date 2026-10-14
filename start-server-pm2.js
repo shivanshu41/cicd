@@ -84,7 +84,12 @@ function loadCicdEnv() {
     const eqIdx = trimmed.indexOf('=');
     if (eqIdx !== -1) {
       const key = trimmed.slice(0, eqIdx).trim();
-      const val = trimmed.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, '');
+      let val = trimmed.slice(eqIdx + 1).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      } else {
+        val = val.replace(/\s+#.*$/, '').trim();
+      }
       env[key] = val;
     }
   }
@@ -346,11 +351,24 @@ ${envFormatted}
       const base64Ecosystem = Buffer.from(ecosystemConfig).toString('base64');
       await execRemote(conn, `echo "${base64Ecosystem}" | base64 -d > ${ecosystemPath}`);
 
-      log('PM2', `Starting/restarting PM2 process "${CONFIG.pm2AppName}"...`, colors.magenta);
-      await execRemote(conn, `${pathEnv}; cd ${CONFIG.remoteDir} && pm2 delete ${CONFIG.pm2AppName} || true; pm2 start ecosystem.config.js --update-env && pm2 save`);
+      log('CLEANUP', 'Stopping any conflicting PM2 processes and Docker stacks...', colors.yellow);
+      await execRemote(conn, `
+        ${pathEnv};
+        pm2 delete ${CONFIG.pm2AppName} app || true;
+        sudo pm2 delete ${CONFIG.pm2AppName} app || true;
+        sudo docker compose -f "${CONFIG.remoteDir}/docker-compose.prod.yml" down --remove-orphans 2>/dev/null || true;
+        sudo docker compose -f "${CONFIG.remoteDir}/docker-compose.yml" down --remove-orphans 2>/dev/null || true;
+        sudo docker stop phc_commerce-frontend-1 phc_commerce-web-1 phc_commerce-admin-1 phc_commerce-api-1 phc_commerce-editor-1 2>/dev/null || true;
+      `);
+
+      log('PM2', `Starting PM2 process supervisor "${CONFIG.pm2AppName}"...`, colors.magenta);
+      await execRemote(conn, `${pathEnv}; cd ${CONFIG.remoteDir} && pm2 start ecosystem.config.js --update-env && pm2 save`);
+
+      log('BUILD', 'Monitoring Docker Compose container build & launch (waiting 15s)...', colors.cyan);
+      await new Promise(r => setTimeout(r, 15000));
 
       log('STATUS', 'Fetching Docker Compose container status...', colors.green);
-      const psResult = await execRemote(conn, `cd ${CONFIG.remoteDir} && sudo docker compose -f ${composeFilePath} ps`, false);
+      const psResult = await execRemote(conn, `cd ${CONFIG.remoteDir} && sudo docker compose -f "${composeFilePath}" ps`, false);
       
       log('STATUS', 'Fetching PM2 process list...', colors.green);
       const pm2Status = await execRemote(conn, `${pathEnv}; pm2 list`, false);

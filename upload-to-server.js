@@ -114,7 +114,12 @@ function loadCicdEnv() {
     const eqIdx = trimmed.indexOf('=');
     if (eqIdx !== -1) {
       const key = trimmed.slice(0, eqIdx).trim();
-      const val = trimmed.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, '');
+      let val = trimmed.slice(eqIdx + 1).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      } else {
+        val = val.replace(/\s+#.*$/, '').trim();
+      }
       env[key] = val;
     }
   }

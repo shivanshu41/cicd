@@ -69,7 +69,13 @@ function loadEnvFile(filePath) {
     if (line && !line.startsWith('#')) {
       const [key, ...valueParts] = line.split('=');
       if (key && valueParts.length > 0) {
-        env[key.trim()] = valueParts.join('=').trim();
+        let val = valueParts.join('=').trim();
+        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+          val = val.slice(1, -1);
+        } else {
+          val = val.replace(/\s+#.*$/, '').trim();
+        }
+        env[key.trim()] = val;
       }
     }
   });
