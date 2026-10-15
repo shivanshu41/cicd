@@ -349,7 +349,7 @@ ${envFormatted}
 };
 `;
       const base64Ecosystem = Buffer.from(ecosystemConfig).toString('base64');
-      await execRemote(conn, `echo "${base64Ecosystem}" | base64 -d > ${ecosystemPath}`);
+      await execRemote(conn, `sudo mkdir -p "${CONFIG.remoteDir}" && sudo chown -R ${CONFIG.username}:${CONFIG.username} "${CONFIG.remoteDir}" && echo "${base64Ecosystem}" | sudo tee "${ecosystemPath}" > /dev/null && sudo chown ${CONFIG.username}:${CONFIG.username} "${ecosystemPath}"`);
 
       log('CLEANUP', 'Stopping any conflicting PM2 processes and Docker stacks...', colors.yellow);
       await execRemote(conn, `

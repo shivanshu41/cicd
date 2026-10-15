@@ -557,6 +557,9 @@ async function main() {
         await syncUntrackedFiles(conn, false);
       }
 
+      log('PERM', `Ensuring proper ownership for ${CONFIG.username}...`, colors.dim);
+      await execRemote(conn, `sudo chown -R ${CONFIG.username}:${CONFIG.username} "${CONFIG.remoteDir}" || true`);
+
       log('VERIFY', `Inspecting remote server directory...`, colors.yellow);
       const verifyOutput = await execRemote(conn, `ls -la ${CONFIG.remoteDir} && echo "" && du -sh ${CONFIG.remoteDir}`);
 
