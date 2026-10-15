@@ -68,6 +68,7 @@ Controls all runtime behavior, domain mode, target server credentials, and build
 | `SSH_KEY_PATH` | File path | `phc-saas-dev.pem` | Path to the private SSH key file (`.pem` or `id_rsa`). |
 | `SSH_PASS` | Password | `""` | Password if using password-based SSH instead of a key. |
 | `REMOTE_DIR` | Absolute path | `/home/ubuntu/...` | Remote deployment folder on the server where the project runs. |
+| `SSH_KEEP_ALIVE` | Milliseconds / Duration | `7200000` | SSH keep-alive interval (default `7200000` = 2hrs; supports `2h`, `120m`, `7200s`). |
 | `SERVICES_FILE`| File path | `cicd.services.json` | Path to JSON file defining microservices and ports. |
 | `CLEAN_DEPLOY` | `true`, `false` | `true` | When `true`, wipes existing remote code directory before extracting the new build. |
 | `DOCKER_BUILD` | `true`, `false` | `true` | When `true`, passes `--build` to `docker compose up -d` to rebuild container images. |

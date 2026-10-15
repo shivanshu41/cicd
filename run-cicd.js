@@ -49,6 +49,49 @@ function log(prefix, msg, color = colors.cyan) {
   console.log(`${colors.dim}[${timestamp()}]${colors.reset} ${color}[${prefix}]${colors.reset} ${msg}`);
 }
 
+// Parse keep-alive duration string or milliseconds (default: 7200000ms = 2 hours)
+function parseKeepAlive(val, defaultVal = 7200000) {
+  if (val === undefined || val === null || val === '') return defaultVal;
+  if (typeof val === 'number') {
+    if (val <= 0) return defaultVal;
+    if (val <= 7200) return val * 1000;
+    return val;
+  }
+  const str = String(val).trim().toLowerCase();
+  if (!str) return defaultVal;
+  if (str.endsWith('ms')) {
+    const parsed = parseInt(str.slice(0, -2), 10);
+    return isNaN(parsed) || parsed <= 0 ? defaultVal : parsed;
+  }
+  if (str.endsWith('s') || str.endsWith('sec') || str.endsWith('secs')) {
+    const parsed = parseFloat(str.replace(/s(ec(s)?)?$/, ''));
+    return isNaN(parsed) || parsed <= 0 ? defaultVal : Math.round(parsed * 1000);
+  }
+  if (str.endsWith('m') || str.endsWith('min') || str.endsWith('mins')) {
+    const parsed = parseFloat(str.replace(/m(in(s)?)?$/, ''));
+    return isNaN(parsed) || parsed <= 0 ? defaultVal : Math.round(parsed * 60 * 1000);
+  }
+  if (str.endsWith('h') || str.endsWith('hr') || str.endsWith('hrs') || str.endsWith('hours')) {
+    const parsed = parseFloat(str.replace(/h(r(s)?)?|hours?$/, ''));
+    return isNaN(parsed) || parsed <= 0 ? defaultVal : Math.round(parsed * 3600 * 1000);
+  }
+  const parsed = parseInt(str, 10);
+  if (isNaN(parsed) || parsed <= 0) return defaultVal;
+  return parsed <= 7200 ? parsed * 1000 : parsed;
+}
+
+function formatDurationHuman(ms) {
+  if (!ms || isNaN(ms)) return '0s';
+  const hours = Math.floor(ms / 3600000);
+  const minutes = Math.floor((ms % 3600000) / 60000);
+  const seconds = Math.floor((ms % 60000) / 1000);
+  const parts = [];
+  if (hours > 0) parts.push(`${hours}h`);
+  if (minutes > 0) parts.push(`${minutes}m`);
+  if (seconds > 0 || parts.length === 0) parts.push(`${seconds}s`);
+  return parts.join(' ');
+}
+
 // Parse CLI Flags
 function parseArgs() {
   const args = process.argv.slice(2);
@@ -440,6 +483,8 @@ async function main() {
   const sshKey = getConf('key', 'SSH_KEY_PATH', 'phc-saas-dev.pem');
   const sshPass = getConf('pass', 'SSH_PASS', '');
   const remoteDir = getConf('dest', 'REMOTE_DIR', cicdEnv.SSH_DEST || `/home/${sshUser}/phc_commerce`);
+  const sshKeepAliveRaw = cliFlags['keep-alive'] || cliFlags.keepalive || cliFlags.keepAlive || getConf('keep-alive', 'SSH_KEEP_ALIVE', cicdEnv.KEEP_ALIVE || cicdEnv.SSH_KEEPALIVE || 7200000);
+  const sshKeepAlive = parseKeepAlive(sshKeepAliveRaw);
 
   // Target Root Domain
   const targetDomain = getConf('target-domain', 'TARGET_DOMAIN', 'dunlin.io');
@@ -509,6 +554,7 @@ async function main() {
 
   console.log(`  ${colors.bright}Deployment Target:${colors.reset}    ${sshUser}@${sshHost}:${sshPort}`);
   console.log(`  ${colors.bright}Remote Directory:${colors.reset}     ${remoteDir}`);
+  console.log(`  ${colors.bright}SSH Keep-Alive:${colors.reset}       ${formatDurationHuman(sshKeepAlive)} (${sshKeepAlive} ms)`);
   console.log(`  ${colors.bright}Environment:${colors.reset}          ${colors.green}${deployEnv.toUpperCase()}${colors.reset} (${deployEnv === 'dev' ? 'docker-compose.yml' : 'docker-compose.prod.yml'})`);
   console.log(`  ${colors.bright}Domain Mode:${colors.reset}          ${colors.magenta}${domainMode.toUpperCase()}${colors.reset} (${domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain})`);
   console.log(`  ${colors.bright}Clean Deploy:${colors.reset}         ${cleanDeploy ? 'YES' : 'NO'}`);
@@ -659,7 +705,8 @@ async function main() {
       `--host=${sshHost}`,
       `--user=${sshUser}`,
       `--port=${sshPort}`,
-      `--dest=${remoteDir}`
+      `--dest=${remoteDir}`,
+      `--keep-alive=${sshKeepAlive}`
     ];
     if (sshKey) uploadArgs.push(`--key=${sshKey}`);
     if (sshPass) uploadArgs.push(`--pass=${sshPass}`);
@@ -683,7 +730,8 @@ async function main() {
       `--port=${sshPort}`,
       `--dest=${remoteDir}`,
       `--env=${deployEnv}`,
-      `--file=${deployEnv === 'dev' ? 'docker-compose.yml' : 'docker-compose.prod.yml'}`
+      `--file=${deployEnv === 'dev' ? 'docker-compose.yml' : 'docker-compose.prod.yml'}`,
+      `--keep-alive=${sshKeepAlive}`
     ];
     if (sshKey) serverArgs.push(`--key=${sshKey}`);
     if (sshPass) serverArgs.push(`--pass=${sshPass}`);
@@ -708,7 +756,8 @@ async function main() {
     const sslArgs = [
       `--host=${sshHost}`,
       `--user=${sshUser}`,
-      `--port=${sshPort}`
+      `--port=${sshPort}`,
+      `--keep-alive=${sshKeepAlive}`
     ];
     if (sshKey) sslArgs.push(`--key=${sshKey}`);
     if (sshPass) sslArgs.push(`--pass=${sshPass}`);

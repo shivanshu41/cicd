@@ -18,10 +18,11 @@
  *   npm run setup:ssl -- --host=<SERVER_IP> --user=<USER> --key="/path/to/key.pem" --domain=techneeqs.in
  * 
  * Credential Flags:
- *   Host:     --host / -h / process.env.SSH_HOST
- *   User:     --user / -u / process.env.SSH_USER
- *   Password: --pass / -p / process.env.SSH_PASS
- *   Key Path: --key / -k / --identity / process.env.SSH_KEY_PATH
+ *   Host:       --host / -h / process.env.SSH_HOST
+ *   User:       --user / -u / process.env.SSH_USER
+ *   Password:   --pass / -p / process.env.SSH_PASS
+ *   Key Path:   --key / -k / --identity / process.env.SSH_KEY_PATH
+ *   Keep Alive: --keep-alive / --keepalive / process.env.SSH_KEEP_ALIVE (default: 7200000ms / 2hrs)
  * ============================================================================
  */
 
@@ -402,6 +403,49 @@ if (cliTargetDomain) {
   resolvedDomain = 'dunlin.io';
 }
 
+// Parse keep-alive duration string or milliseconds (default: 7200000ms = 2 hours)
+function parseKeepAlive(val, defaultVal = 7200000) {
+  if (val === undefined || val === null || val === '') return defaultVal;
+  if (typeof val === 'number') {
+    if (val <= 0) return defaultVal;
+    if (val <= 7200) return val * 1000;
+    return val;
+  }
+  const str = String(val).trim().toLowerCase();
+  if (!str) return defaultVal;
+  if (str.endsWith('ms')) {
+    const parsed = parseInt(str.slice(0, -2), 10);
+    return isNaN(parsed) || parsed <= 0 ? defaultVal : parsed;
+  }
+  if (str.endsWith('s') || str.endsWith('sec') || str.endsWith('secs')) {
+    const parsed = parseFloat(str.replace(/s(ec(s)?)?$/, ''));
+    return isNaN(parsed) || parsed <= 0 ? defaultVal : Math.round(parsed * 1000);
+  }
+  if (str.endsWith('m') || str.endsWith('min') || str.endsWith('mins')) {
+    const parsed = parseFloat(str.replace(/m(in(s)?)?$/, ''));
+    return isNaN(parsed) || parsed <= 0 ? defaultVal : Math.round(parsed * 60 * 1000);
+  }
+  if (str.endsWith('h') || str.endsWith('hr') || str.endsWith('hrs') || str.endsWith('hours')) {
+    const parsed = parseFloat(str.replace(/h(r(s)?)?|hours?$/, ''));
+    return isNaN(parsed) || parsed <= 0 ? defaultVal : Math.round(parsed * 3600 * 1000);
+  }
+  const parsed = parseInt(str, 10);
+  if (isNaN(parsed) || parsed <= 0) return defaultVal;
+  return parsed <= 7200 ? parsed * 1000 : parsed;
+}
+
+function formatDurationHuman(ms) {
+  if (!ms || isNaN(ms)) return '0s';
+  const hours = Math.floor(ms / 3600000);
+  const minutes = Math.floor((ms % 3600000) / 60000);
+  const seconds = Math.floor((ms % 60000) / 1000);
+  const parts = [];
+  if (hours > 0) parts.push(`${hours}h`);
+  if (minutes > 0) parts.push(`${minutes}m`);
+  if (seconds > 0 || parts.length === 0) parts.push(`${seconds}s`);
+  return parts.join(' ');
+}
+
 const username = cliFlags.user || cliFlags.u || cliFlags.username || getEnv('SSH_USER') || process.env.SSH_USER;
 
 const CONFIG = {
@@ -414,7 +458,11 @@ const CONFIG = {
   domain: resolvedDomain,
   email: cliFlags.email || cliFlags.m || getEnv('SSL_EMAIL') || process.env.SSL_EMAIL || `admin@${resolvedDomain}`,
   debug: cliFlags.debug || cliFlags.v || false,
-  useFreeDomainFallback: useFreeDomain
+  useFreeDomainFallback: useFreeDomain,
+  keepaliveInterval: parseKeepAlive(
+    cliFlags['keep-alive'] || cliFlags.keepalive || cliFlags.keepAlive ||
+    getEnv('SSH_KEEP_ALIVE') || getEnv('KEEP_ALIVE') || getEnv('SSH_KEEPALIVE') || 7200000
+  )
 };
 
 const colors = {
@@ -504,6 +552,7 @@ async function startSslDomainSetup() {
 
   console.log(`  ${colors.bright}Target Server:${colors.reset}    ${CONFIG.username}@${CONFIG.host}:${CONFIG.port}`);
   console.log(`  ${colors.bright}Target Domain:${colors.reset}    ${activeDomain}`);
+  console.log(`  ${colors.bright}SSH Keep-Alive:${colors.reset}   ${formatDurationHuman(CONFIG.keepaliveInterval)} (${CONFIG.keepaliveInterval} ms)`);
   console.log(`  ${colors.bright}Cert Email:${colors.reset}       ${CONFIG.email}`);
   console.log(`  ${colors.bright}Debug Mode:${colors.reset}       ${CONFIG.debug ? 'ENABLED' : 'DISABLED'}\n`);
 
@@ -615,7 +664,8 @@ ${bodyLimitHeader}
       port: config.port,
       username: config.username,
       readyTimeout: 30000,
-      keepaliveInterval: 10000
+      keepaliveInterval: config.keepaliveInterval,
+      keepaliveCountMax: 3
     };
 
     if (config.keyPath) {

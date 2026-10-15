@@ -115,6 +115,7 @@ SSH_USER=ubuntu
 SSH_KEY_PATH=phc-saas-dev.pem
 SSH_PASS=
 REMOTE_DIR=/home/ubuntu/my_project
+SSH_KEEP_ALIVE=7200000 # Keep-alive interval in ms (2 hours); supports '2h', '120m', '7200s'
 
 # ------------------------------------------------------------------------------
 # 4. MICROSERVICES & PORT ROUTING CONFIGURATION (ADVANCED DISCOVERY)
