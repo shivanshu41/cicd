@@ -585,13 +585,23 @@ async function startSslDomainSetup() {
       for (const s of services) {
         const domain = CONFIG.useFreeDomainFallback
           ? `${s.subdomain}-${sslipDomain}`
-          : `${s.subdomain}.${activeDomain}`;
+          : (s.isApex ? activeDomain : `${s.subdomain}.${activeDomain}`);
         
-        certbotDomains.push(domain);
+        const serverNamesList = [];
+        if (s.isApex && !CONFIG.useFreeDomainFallback) {
+          serverNamesList.push(activeDomain, `www.${activeDomain}`);
+          if (s.subdomain && s.subdomain !== 'web' && s.subdomain !== 'app' && s.subdomain !== activeDomain) {
+            serverNamesList.push(`${s.subdomain}.${activeDomain}`);
+          }
+        } else {
+          serverNamesList.push(domain);
+        }
 
-        const serverNames = (s.isApex && !CONFIG.useFreeDomainFallback)
-          ? `${domain} ${activeDomain} www.${activeDomain}`
-          : domain;
+        serverNamesList.forEach(d => {
+          if (!certbotDomains.includes(d)) certbotDomains.push(d);
+        });
+
+        const serverNames = serverNamesList.join(' ');
 
         console.log(`  - ${s.name.padEnd(16)}: ${colors.cyan}https://${domain}${colors.reset} -> http://127.0.0.1:${s.port}`);
 
@@ -628,17 +638,31 @@ ${bodyLimitHeader}
       await execRemote(conn, `echo "${b64Config}" | base64 -d | sudo tee ${confPath} > /dev/null`);
       await execRemote(conn, `sudo ln -sf ${confPath} ${enabledPath}`);
       await execRemote(conn, 'sudo rm -f /etc/nginx/sites-enabled/default || true');
+      if (confName !== 'phc_commerce') {
+        await execRemote(conn, 'sudo rm -f /etc/nginx/sites-enabled/phc_commerce.conf || true');
+      }
+      await execRemote(conn, 'sudo find /etc/nginx/sites-enabled/ -xtype l -delete || true');
       await execRemote(conn, 'sudo nginx -t && sudo systemctl reload nginx');
 
-      log('CERTBOT', `Provisioning Let's Encrypt TLS/SSL certificates for ${certbotDomains.join(', ')}...`, colors.magenta);
-      const certbotArgs = certbotDomains.map(d => `-d ${d}`).join(' ');
-      const certbotCmd = `sudo certbot --nginx --non-interactive --agree-tos -m ${CONFIG.email} ${certbotArgs} --redirect || true`;
-      await execRemote(conn, certbotCmd);
+      log('CERTBOT', `Validating DNS records and provisioning Let's Encrypt TLS/SSL certificates...`, colors.magenta);
+      for (const d of certbotDomains) {
+        // Pre-validate DNS resolution to avoid Let's Encrypt rate limits and certbot failures
+        let resolves = false;
+        try {
+          const checkRes = await execRemote(conn, `python3 -c "import socket; socket.gethostbyname('${d}')" > /dev/null 2>&1 && echo "OK" || echo "FAIL"`);
+          resolves = checkRes.stdout.trim() === 'OK';
+        } catch (_) {
+          resolves = false;
+        }
 
-      if (!CONFIG.useFreeDomainFallback && services.some(s => s.isApex)) {
-        log('CERTBOT', `Attempting TLS/SSL certificates for apex domains: ${activeDomain}, www.${activeDomain}...`, colors.magenta);
-        const certbotApexCmd = `sudo certbot --nginx --non-interactive --agree-tos -m ${CONFIG.email} -d ${activeDomain} -d www.${activeDomain} --redirect || true`;
-        await execRemote(conn, certbotApexCmd);
+        if (!resolves) {
+          log('DNS', `Skipping SSL for "${d}": No public DNS record found (NXDOMAIN). Point DNS to this server and re-run to activate SSL.`, colors.yellow);
+          continue;
+        }
+
+        log('CERTBOT', `Requesting TLS/SSL certificate for ${d}...`, colors.magenta);
+        const certbotCmd = `sudo certbot --nginx --non-interactive --agree-tos -m ${CONFIG.email} -d ${d} --redirect || true`;
+        await execRemote(conn, certbotCmd);
       }
 
       console.log(`\n${colors.green}${colors.bright}=====================================================${colors.reset}`);
