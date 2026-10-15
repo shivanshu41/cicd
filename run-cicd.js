@@ -736,6 +736,7 @@ async function main() {
     if (sshKey) serverArgs.push(`--key=${sshKey}`);
     if (sshPass) serverArgs.push(`--pass=${sshPass}`);
     if (dockerBuild) serverArgs.push('--build');
+    if (cleanDeploy) serverArgs.push('--clean');
 
     // Dynamically forward all discovered service ports to PM2 server manager
     enabledServices.forEach(s => {

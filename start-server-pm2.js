@@ -167,6 +167,7 @@ const CONFIG = {
   deployEnv: deployEnv,
   composeFile: defaultCompose,
   build: cliFlags.build !== undefined ? (cliFlags.build === true || cliFlags.build === 'true') : (getVal('DOCKER_BUILD') !== 'false'),
+  clean: cliFlags.clean !== undefined ? (cliFlags.clean === true || cliFlags.clean === 'true') : (getVal('CLEAN_DEPLOY') === 'true'),
   recreate: cliFlags.recreate || false,
   service: cliFlags.service || '',
   
@@ -408,6 +409,7 @@ ${envFormatted}
         sudo docker compose -f "${CONFIG.remoteDir}/docker-compose.prod.yml" down --remove-orphans 2>/dev/null || true;
         sudo docker compose -f "${CONFIG.remoteDir}/docker-compose.yml" down --remove-orphans 2>/dev/null || true;
         sudo docker stop phc_commerce-frontend-1 phc_commerce-web-1 phc_commerce-admin-1 phc_commerce-api-1 phc_commerce-editor-1 2>/dev/null || true;
+        ${CONFIG.clean ? 'sudo docker volume rm -f phc_commerce_api_node_modules phc_commerce_web_node_modules phc_commerce_admin_node_modules phc_commerce_editor_node_modules 2>/dev/null || true;' : ''}
       `);
 
       log('PM2', `Starting PM2 process supervisor "${CONFIG.pm2AppName}"...`, colors.magenta);
