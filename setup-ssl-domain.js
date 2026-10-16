@@ -458,6 +458,7 @@ const CONFIG = {
   domain: resolvedDomain,
   email: cliFlags.email || cliFlags.m || getEnv('SSL_EMAIL') || process.env.SSL_EMAIL || `admin@${resolvedDomain}`,
   debug: cliFlags.debug || cliFlags.v || false,
+  dryRun: cliFlags['dry-run'] || false,
   useFreeDomainFallback: useFreeDomain,
   keepaliveInterval: parseKeepAlive(
     cliFlags['keep-alive'] || cliFlags.keepalive || cliFlags.keepAlive ||
@@ -561,6 +562,12 @@ async function startSslDomainSetup() {
   conn.on('ready', async () => {
     log('SSH', `Authentication successful!`, colors.green);
 
+    if (CONFIG.dryRun) {
+      log('SSH', `Dry-run mode: SSH authentication verified successfully! Exiting without changes.`, colors.green);
+      conn.end();
+      return;
+    }
+
     try {
       log('DEBIAN', 'Updating apt package cache and installing Nginx + Certbot...', colors.yellow);
       await execRemote(conn, 'sudo apt-get update -y && sudo apt-get install -y nginx certbot python3-certbot-nginx curl');
@@ -589,7 +596,10 @@ async function startSslDomainSetup() {
         
         const serverNamesList = [];
         if (s.isApex && !CONFIG.useFreeDomainFallback) {
-          serverNamesList.push(activeDomain, `www.${activeDomain}`);
+          serverNamesList.push(activeDomain);
+          if (cliFlags.www || cliFlags['include-www'] || getEnv('INCLUDE_WWW') === 'true') {
+            serverNamesList.push(`www.${activeDomain}`);
+          }
           if (s.subdomain && s.subdomain !== 'web' && s.subdomain !== 'app' && s.subdomain !== activeDomain) {
             serverNamesList.push(`${s.subdomain}.${activeDomain}`);
           }
@@ -692,6 +702,10 @@ ${bodyLimitHeader}
       keepaliveCountMax: 3
     };
 
+    if (config.password) {
+      options.password = config.password;
+    }
+
     if (config.keyPath) {
       const resolvedKeyPath = path.resolve(config.keyPath);
       if (fs.existsSync(resolvedKeyPath)) {
@@ -702,10 +716,7 @@ ${bodyLimitHeader}
         }
       } else {
         console.warn(`${colors.yellow}[SSH] Warning: Private key file not found at "${resolvedKeyPath}". Falling back to password authentication.${colors.reset}`);
-        options.password = config.password;
       }
-    } else {
-      options.password = config.password;
     }
 
     return options;

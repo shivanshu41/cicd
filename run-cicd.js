@@ -476,13 +476,20 @@ async function main() {
     domainMode = 'domain';
   }
 
-  // Target Server Credentials
-  const sshHost = getConf('host', 'SSH_HOST', '3.86.15.220');
+  // Target Server Credentials (read strictly from CLI, process.env, or .env.cicd)
+  const sshHost = getConf('host', 'SSH_HOST', null);
   const sshPort = parseInt(getConf('port', 'SSH_PORT', 22), 10);
-  const sshUser = getConf('user', 'SSH_USER', 'ubuntu');
-  const sshKey = getConf('key', 'SSH_KEY_PATH', 'phc-saas-dev.pem');
+  const sshUser = getConf('user', 'SSH_USER', null);
   const sshPass = getConf('pass', 'SSH_PASS', '');
-  const remoteDir = getConf('dest', 'REMOTE_DIR', cicdEnv.SSH_DEST || `/home/${sshUser}/phc_commerce`);
+  const sshKey = getConf('key', 'SSH_KEY_PATH', null);
+
+  if (!sshHost || !sshUser || (!sshPass && !sshKey)) {
+    console.error(`\n${colors.red}${colors.bright}✖ Error: Missing required SSH credentials in .env.cicd or CLI flags.${colors.reset}`);
+    console.error('Please configure SSH_HOST, SSH_USER, and either SSH_PASS or SSH_KEY_PATH.\n');
+    process.exit(1);
+  }
+
+  const remoteDir = getConf('dest', 'REMOTE_DIR', cicdEnv.SSH_DEST || (sshUser ? `/home/${sshUser}/phc_commerce` : null));
   const sshKeepAliveRaw = cliFlags['keep-alive'] || cliFlags.keepalive || cliFlags.keepAlive || getConf('keep-alive', 'SSH_KEEP_ALIVE', cicdEnv.KEEP_ALIVE || cicdEnv.SSH_KEEPALIVE || 7200000);
   const sshKeepAlive = parseKeepAlive(sshKeepAliveRaw);
 
@@ -685,7 +692,19 @@ async function main() {
       REACT_APP_STOREFRONT_URL: storeUrl
     });
 
-    log('SYNC', `Production docker environment files updated (preserved .env.production files).`, colors.green);
+    // Update subproject .env.production files so frontend docker builds bake in the correct URLs
+    updateEnvFile(path.resolve(ROOT_DIR, 'phc_commerce_admin', '.env.production'), {
+      VITE_API_URL: apiUrl,
+      VITE_EDITOR_URL: editorUrl
+    });
+
+    updateEnvFile(path.resolve(ROOT_DIR, '3d-editor-react', '.env.production'), {
+      REACT_APP_API_URL: apiBase,
+      REACT_APP_ADMIN_URL: adminUrl,
+      REACT_APP_STOREFRONT_URL: storeUrl
+    });
+
+    log('SYNC', `Production docker & build environment files updated successfully!`, colors.green);
   }
 
   if (syncOnly) {

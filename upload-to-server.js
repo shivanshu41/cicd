@@ -582,6 +582,12 @@ async function main() {
   conn.on('ready', async () => {
     log('SSH', `Authentication successful!`, colors.green);
 
+    if (CONFIG.dryRun) {
+      log('SSH', `Dry-run mode: SSH authentication verified successfully! Exiting without changes.`, colors.green);
+      conn.end();
+      return;
+    }
+
     try {
       debugLog('CLEANUP', 'Removing any leftover temporary upload archives...');
       await execRemote(conn, `rm -f /home/${CONFIG.username}/phc_upload_temp_*.tar.gz`);
@@ -641,6 +647,10 @@ async function main() {
       keepaliveCountMax: 3
     };
 
+    if (config.password) {
+      options.password = config.password;
+    }
+
     if (config.keyPath) {
       const resolvedKeyPath = path.resolve(config.keyPath);
       if (fs.existsSync(resolvedKeyPath)) {
@@ -651,10 +661,7 @@ async function main() {
         }
       } else {
         console.warn(colors.yellow + `[SSH] Warning: Private key file not found at "${resolvedKeyPath}". Falling back to password authentication.` + colors.reset);
-        options.password = config.password;
       }
-    } else {
-      options.password = config.password;
     }
 
     return options;

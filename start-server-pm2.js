@@ -170,6 +170,7 @@ const CONFIG = {
   clean: cliFlags.clean !== undefined ? (cliFlags.clean === true || cliFlags.clean === 'true') : (getVal('CLEAN_DEPLOY') === 'true'),
   recreate: cliFlags.recreate || false,
   service: cliFlags.service || '',
+  dryRun: cliFlags['dry-run'] || false,
   
   pm2AppName: cliFlags['pm2-name'] || cliFlags.name || cliFlags.app || process.env.PM2_NAME || process.env.APP_NAME || 'phc-commerce-docker',
   debug: cliFlags.debug || cliFlags.v || getVal('VERBOSE') === 'true',
@@ -272,6 +273,12 @@ async function startPm2DockerService() {
 
   conn.on('ready', async () => {
     log('SSH', `Authentication successful!`, colors.green);
+
+    if (CONFIG.dryRun) {
+      log('SSH', `Dry-run mode: SSH authentication verified successfully! Exiting without changes.`, colors.green);
+      conn.end();
+      return;
+    }
 
     try {
       log('CHECK', `Checking remote directory and configuration files in ${CONFIG.remoteDir}...`, colors.yellow);
@@ -457,6 +464,10 @@ ${envFormatted}
       keepaliveCountMax: 3
     };
 
+    if (config.password) {
+      options.password = config.password;
+    }
+
     if (config.keyPath) {
       const resolvedKeyPath = path.resolve(config.keyPath);
       if (fs.existsSync(resolvedKeyPath)) {
@@ -467,10 +478,7 @@ ${envFormatted}
         }
       } else {
         console.warn(`${colors.yellow}[SSH] Warning: Private key file not found at "${resolvedKeyPath}". Falling back to password authentication.${colors.reset}`);
-        options.password = config.password;
       }
-    } else {
-      options.password = config.password;
     }
 
     return options;
