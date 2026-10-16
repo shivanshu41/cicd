@@ -600,9 +600,6 @@ async function startSslDomainSetup() {
           if (cliFlags.www || cliFlags['include-www'] || getEnv('INCLUDE_WWW') === 'true') {
             serverNamesList.push(`www.${activeDomain}`);
           }
-          if (s.subdomain && s.subdomain !== 'web' && s.subdomain !== 'app' && s.subdomain !== activeDomain) {
-            serverNamesList.push(`${s.subdomain}.${activeDomain}`);
-          }
         } else {
           serverNamesList.push(domain);
         }

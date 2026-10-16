@@ -535,7 +535,9 @@ async function main() {
   // Dynamic CORS Allowed Origins covering all enabled service domains + free sslip domains + localhost
   const corsSet = new Set();
   enabledServices.forEach(s => {
-    corsSet.add(`https://${s.subdomain}.${targetDomain}`);
+    if (!s.isApex) {
+      corsSet.add(`https://${s.subdomain}.${targetDomain}`);
+    }
     corsSet.add(`https://${s.subdomain}-${sshHost}.sslip.io`);
     if (s.isApex) {
       corsSet.add(`https://${targetDomain}`);
