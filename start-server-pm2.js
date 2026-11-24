@@ -319,6 +319,31 @@ async function startPm2DockerService() {
 
       log('DOCKER', `Using compose configuration: ${composeFileName}`, colors.green);
 
+      log('DOCKER', 'Checking Docker & Docker Compose installation on server...', colors.yellow);
+      const dockerCheck = await execRemote(conn, 'which docker || true');
+      if (!dockerCheck.stdout.includes('docker')) {
+        log('DOCKER', 'Docker not found. Installing Docker and Docker Compose plugin...', colors.magenta);
+        await execRemote(conn, `
+          sudo apt-get update -y &&
+          sudo apt-get install -y ca-certificates curl gnupg &&
+          sudo install -m 0755 -d /etc/apt/keyrings &&
+          if [ ! -f /etc/apt/keyrings/docker.asc ]; then
+            sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+            sudo chmod a+r /etc/apt/keyrings/docker.asc
+          fi &&
+          echo "deb [arch=\$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu \$(. /etc/os-release && echo "$VERSION_CODENAME") stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null &&
+          sudo apt-get update -y &&
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin &&
+          sudo usermod -aG docker ${CONFIG.username} &&
+          sudo systemctl enable --now docker
+        `);
+        log('DOCKER', 'Docker installed successfully.', colors.green);
+      } else {
+        await execRemote(conn, 'sudo systemctl is-active --quiet docker || sudo systemctl start docker');
+        await execRemote(conn, `sudo usermod -aG docker ${CONFIG.username} 2>/dev/null || true`);
+        log('DOCKER', 'Docker & Docker Compose are installed and running.', colors.green);
+      }
+
       const pathEnv = `export NVM_DIR="$HOME/.nvm"; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"; export PATH=$PATH:$NVM_DIR/versions/node/$(ls $NVM_DIR/versions/node 2>/dev/null | tail -n 1)/bin:/usr/local/bin:/usr/bin`;
 
       log('PM2', 'Checking PM2 installation on server...', colors.yellow);
@@ -331,13 +356,20 @@ async function startPm2DockerService() {
         log('PM2', 'PM2 is installed and ready.', colors.green);
       }
 
-      log('PM2', `Configuring PM2 process supervisor "${CONFIG.pm2AppName}"...`, colors.cyan);
-      
-      const buildFlag = CONFIG.build ? '--build' : '';
-      const recreateFlag = CONFIG.recreate ? '--force-recreate' : '';
+      // Pre-build images in background while containers continue to serve live traffic (zero-downtime build)
       const serviceTarget = CONFIG.service || '';
       const composeFilePath = `${CONFIG.remoteDir}/${composeFileName}`;
-      const composeArgs = `docker compose -f ${composeFilePath} up ${buildFlag} ${recreateFlag} ${serviceTarget}`.replace(/\s+/g, ' ').trim();
+
+      if (CONFIG.build) {
+        log('BUILD', 'Pre-building Docker images in background while existing containers continue serving traffic...', colors.cyan);
+        await execRemote(conn, `cd "${CONFIG.remoteDir}" && sudo docker compose -f "${composeFilePath}" build ${serviceTarget}`, true);
+        log('BUILD', 'Docker images built successfully with zero live-traffic interruption.', colors.green);
+      }
+
+      log('PM2', `Configuring PM2 process supervisor "${CONFIG.pm2AppName}"...`, colors.cyan);
+      
+      const recreateFlag = CONFIG.recreate ? '--force-recreate' : '';
+      const composeArgs = `docker compose -f ${composeFilePath} up ${recreateFlag} ${serviceTarget}`.replace(/\s+/g, ' ').trim();
 
       const envPortEntries = {
         NODE_ENV: `'${CONFIG.deployEnv === 'prod' ? 'production' : 'development'}'`
@@ -408,22 +440,78 @@ ${envFormatted}
       const base64Ecosystem = Buffer.from(ecosystemConfig).toString('base64');
       await execRemote(conn, `sudo mkdir -p "${CONFIG.remoteDir}" && sudo chown -R ${CONFIG.username}:${CONFIG.username} "${CONFIG.remoteDir}" && echo "${base64Ecosystem}" | base64 -d | sudo tee "${ecosystemPath}" > /dev/null && sudo chown ${CONFIG.username}:${CONFIG.username} "${ecosystemPath}"`);
 
-      log('CLEANUP', 'Stopping any conflicting PM2 processes and Docker stacks...', colors.yellow);
-      await execRemote(conn, `
-        ${pathEnv};
-        pm2 delete ${CONFIG.pm2AppName} app || true;
-        sudo pm2 delete ${CONFIG.pm2AppName} app || true;
-        sudo docker compose -f "${CONFIG.remoteDir}/docker-compose.prod.yml" down --remove-orphans 2>/dev/null || true;
-        sudo docker compose -f "${CONFIG.remoteDir}/docker-compose.yml" down --remove-orphans 2>/dev/null || true;
-        sudo docker stop phc_commerce-frontend-1 phc_commerce-web-1 phc_commerce-admin-1 phc_commerce-api-1 phc_commerce-editor-1 2>/dev/null || true;
-        ${CONFIG.clean ? 'sudo docker volume rm -f phc_commerce_api_node_modules phc_commerce_web_node_modules phc_commerce_admin_node_modules phc_commerce_editor_node_modules 2>/dev/null || true;' : ''}
-      `);
+      if (CONFIG.clean) {
+        log('CLEANUP', 'Performing full clean deployment (--clean): removing existing stacks and volumes...', colors.yellow);
+        await execRemote(conn, `
+          ${pathEnv};
+          pm2 delete ${CONFIG.pm2AppName} app 2>/dev/null || true;
+          sudo pm2 delete ${CONFIG.pm2AppName} app 2>/dev/null || true;
+          pm2 save 2>/dev/null || true;
+          sudo docker compose -f "${CONFIG.remoteDir}/docker-compose.prod.yml" down --remove-orphans --timeout 15 2>/dev/null || true;
+          sudo docker compose -f "${CONFIG.remoteDir}/docker-compose.yml" down --remove-orphans --timeout 15 2>/dev/null || true;
+          sudo docker stop phc_commerce-frontend-1 phc_commerce-web-1 phc_commerce-admin-1 phc_commerce-api-1 phc_commerce-editor-1 2>/dev/null || true;
+          for i in $(seq 1 15); do
+            RUNNING=$(sudo docker ps -q --filter "name=phc_commerce" 2>/dev/null || true)
+            if [ -z "$RUNNING" ]; then
+              break
+            fi
+            sleep 1
+          done
+          sudo docker volume rm -f phc_commerce_api_node_modules phc_commerce_web_node_modules phc_commerce_admin_node_modules phc_commerce_editor_node_modules 2>/dev/null || true;
+        `);
+      } else {
+        log('DEPLOY', 'Preserving running containers for zero-downtime transition...', colors.cyan);
+        await execRemote(conn, `
+          ${pathEnv};
+          pm2 delete ${CONFIG.pm2AppName} app 2>/dev/null || true;
+          sudo pm2 delete ${CONFIG.pm2AppName} app 2>/dev/null || true;
+          pm2 save 2>/dev/null || true;
+        `);
+      }
 
-      log('PM2', `Starting PM2 process supervisor "${CONFIG.pm2AppName}"...`, colors.magenta);
-      await execRemote(conn, `${pathEnv}; cd ${CONFIG.remoteDir} && pm2 start ecosystem.config.js --update-env && pm2 save`);
+      log('DOCKER', 'Starting Docker Compose services in detached mode (managed by Docker restart policies)...', colors.magenta);
+      await execRemote(conn, `sudo systemctl enable docker 2>/dev/null || true; cd "${CONFIG.remoteDir}" && sudo docker compose -f "${composeFilePath}" up -d ${recreateFlag} ${serviceTarget}`, true);
 
-      log('BUILD', 'Monitoring Docker Compose container build & launch (waiting 15s)...', colors.cyan);
-      await new Promise(r => setTimeout(r, 15000));
+      log('HEALTH', 'Monitoring Docker Compose container launch and health status...', colors.cyan);
+      let isReady = false;
+      const pollStart = Date.now();
+      const maxWait = 90000;
+      while (Date.now() - pollStart < maxWait) {
+        const psCheck = await execRemote(conn, `cd "${CONFIG.remoteDir}" && sudo docker compose -f "${composeFilePath}" ps 2>/dev/null || true`, false);
+        const out = psCheck.stdout || '';
+
+        // If any container is still starting, wait
+        if (out.includes('health: starting') || out.includes('(starting)')) {
+          await new Promise(r => setTimeout(r, 2000));
+          continue;
+        }
+
+        // If any container exited, attempt auto-restart
+        if (out.includes('Exited') || out.includes('dead')) {
+          log('WARN', 'Detected exited container(s) during startup, attempting auto-restart...', colors.yellow);
+          await execRemote(conn, `cd "${CONFIG.remoteDir}" && sudo docker compose -f "${composeFilePath}" up -d 2>/dev/null || true`, false);
+          await new Promise(r => setTimeout(r, 3000));
+          continue;
+        }
+
+        // Verify that target containers are running and healthy
+        const lines = out.split('\n').filter(l => l.includes('phc_commerce') || l.includes('api') || l.includes('frontend') || l.includes('web') || l.includes('admin') || l.includes('editor'));
+        const hasExited = lines.some(l => l.toLowerCase().includes('exit') || l.toLowerCase().includes('dead'));
+        const allRunning = lines.length > 0 && lines.every(l => l.includes('Up') || l.includes('running'));
+
+        if (allRunning && !hasExited) {
+          isReady = true;
+          break;
+        }
+
+        await new Promise(r => setTimeout(r, 2000));
+      }
+
+      if (isReady) {
+        log('HEALTH', 'All service containers are up and healthy!', colors.green);
+      } else {
+        log('WARN', 'Containers are still completing startup; check status below.', colors.yellow);
+      }
 
       log('STATUS', 'Fetching Docker Compose container status...', colors.green);
       const psResult = await execRemote(conn, `cd ${CONFIG.remoteDir} && sudo docker compose -f "${composeFilePath}" ps`, false);

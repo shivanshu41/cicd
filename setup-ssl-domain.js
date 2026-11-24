@@ -613,13 +613,19 @@ async function startSslDomainSetup() {
         console.log(`  - ${s.name.padEnd(16)}: ${colors.cyan}https://${domain}${colors.reset} -> http://127.0.0.1:${s.port}`);
 
         const bodyLimitHeader = s.clientMaxBodySize ? `        client_max_body_size ${s.clientMaxBodySize};` : '';
+        const upstreamName = `upstream_${(s.service || s.name).toLowerCase().replace(/[^a-z0-9_-]/g, '_')}`;
 
         serverBlocks.push(`
+upstream ${upstreamName} {
+    server 127.0.0.1:${s.port} max_fails=0;
+    keepalive 32;
+}
+
 server {
     listen 80;
     server_name ${serverNames};
     location / {
-        proxy_pass http://127.0.0.1:${s.port};
+        proxy_pass http://${upstreamName};
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection 'upgrade';
@@ -628,6 +634,14 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+
+        # Zero-downtime resilience: hold and retry during container boot/restart
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 60s;
+        proxy_send_timeout 60s;
+        proxy_next_upstream error timeout invalid_header http_502 http_503;
+        proxy_next_upstream_tries 3;
+        proxy_next_upstream_timeout 15s;
 ${bodyLimitHeader}
     }
 }

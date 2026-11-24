@@ -183,7 +183,7 @@ const CONFIG = {
   password: cliFlags.pass || cliFlags.p || cliFlags.password || getVal('SSH_PASS'),
   keyPath: cliFlags.key || cliFlags.k || cliFlags.keypath || cliFlags.identity || getVal('SSH_KEY_PATH', null),
   remoteDir: cliFlags.dest || cliFlags.d || cliFlags.dir || getVal('REMOTE_DIR') || getVal('SSH_DEST') || (username ? `/home/${username}/phc_commerce` : null),
-  clean: cliFlags.clean || cliFlags.c || cliFlags.wipe || getVal('CLEAN_DEPLOY') === 'true' || false,
+  clean: Boolean(cliFlags.clean || cliFlags.c || cliFlags.wipe),
   dryRun: cliFlags['dry-run'] || false,
   debug: cliFlags.debug || cliFlags.verbose || cliFlags.v || process.env.DEBUG === 'true' || getVal('VERBOSE') === 'true',
   quick: cliFlags.quick || cliFlags.diff || cliFlags.fast || getVal('QUICK_SYNC') === 'true' || false,
@@ -256,12 +256,12 @@ function shouldIgnorePath(relativePath) {
   const normalized = relativePath.replace(/\\/g, '/');
   const parts = normalized.split('/');
 
-  if (parts.includes('node_modules') || parts.includes('.git') || parts.includes('.next')) {
+  if (parts.includes('node_modules') || parts.includes('.git') || parts.includes('.next') || parts.includes('scratch') || parts.includes('dist') || parts.includes('build')) {
     return true;
   }
 
   const baseName = path.basename(normalized);
-  if (baseName.endsWith('.log') || baseName === '.DS_Store' || baseName.startsWith('phc_upload_temp_')) {
+  if (baseName.endsWith('.log') || baseName === '.DS_Store' || baseName.startsWith('phc_upload_temp_') || baseName.endsWith('.pem')) {
     return true;
   }
 
@@ -331,6 +331,7 @@ function highSpeedSshStream(conn) {
         '--exclude=.next',
         '--exclude=dist',
         '--exclude=build',
+        '--exclude=scratch',
         '--exclude=*.log',
         '--exclude=phc_upload_temp_*.tar.gz',
         '--exclude=*.pem',
@@ -353,7 +354,14 @@ function highSpeedSshStream(conn) {
 
       // Drain remote stdout/stderr so ssh2 can emit 'close' once `cat` exits
       stream.resume();
-      stream.stderr.on('data', (data) => debugLog('REMOTE_STDERR', data.toString().trim()));
+      let remoteError = null;
+      stream.stderr.on('data', (data) => {
+        const msg = data.toString().trim();
+        debugLog('REMOTE_STDERR', msg);
+        if (msg.toLowerCase().includes('error') || msg.toLowerCase().includes('no space left')) {
+          remoteError = msg;
+        }
+      });
 
       tarProcess.stdout.on('data', (chunk) => {
         transferredBytes += chunk.length;
@@ -411,11 +419,17 @@ function highSpeedSshStream(conn) {
       };
 
       stream.on('close', () => {
+        if (remoteError) {
+          return finishUpload(new Error(`Remote upload stream failed: ${remoteError}`));
+        }
         log('UPLOAD', `Upload complete! ${formatBytes(transferredBytes)} sent to remote server.`, colors.green);
         finishUpload();
       });
 
-      stream.on('exit', () => {
+      stream.on('exit', (code) => {
+        if (code !== undefined && code !== null && code !== 0) {
+          return finishUpload(new Error(`Remote process exited with code ${code}${remoteError ? ': ' + remoteError : ''}`));
+        }
         setTimeout(() => {
           if (!isResolved) {
             log('UPLOAD', `Upload finalized (${formatBytes(transferredBytes)}).`, colors.green);
@@ -494,10 +508,30 @@ async function extractRemoteArchive(conn) {
 }
 
 // Quick Incremental Sync (Changed / Modified Files Only)
+function getAllFiles(dirPath, relativeTo = ROOT_DIR) {
+  let results = [];
+  try {
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join(dirPath, entry.name);
+      const relPath = path.relative(relativeTo, fullPath).replace(/\\/g, '/');
+      if (shouldIgnorePath(relPath)) continue;
+      if (entry.isDirectory()) {
+        results = results.concat(getAllFiles(fullPath, relativeTo));
+      } else if (entry.isFile()) {
+        results.push({ status: '??', filePath: relPath });
+      }
+    }
+  } catch (err) {
+    debugLog('DIR_READ_ERR', `Failed to read dir ${dirPath}: ${err.message}`);
+  }
+  return results;
+}
+
 function getGitChangedFiles() {
   try {
     const diffFiles = execSync('git status --porcelain', { cwd: ROOT_DIR, encoding: 'utf8' });
-    const fileList = diffFiles
+    const rawList = diffFiles
       .split('\n')
       .filter(line => line.trim().length > 0)
       .map(line => {
@@ -506,9 +540,37 @@ function getGitChangedFiles() {
         const filePath = line.substring(3).trim().replace(/^"|"$/g, '');
         return { status, filePath };
       })
-      .filter(item => item !== null && !shouldIgnorePath(item.filePath) && fs.existsSync(path.join(ROOT_DIR, item.filePath)));
+      .filter(item => item !== null && !shouldIgnorePath(item.filePath));
 
-    return fileList;
+    const finalFiles = [];
+    const seen = new Set();
+
+    for (const item of rawList) {
+      const fullLocalPath = path.join(ROOT_DIR, item.filePath);
+      if (!fs.existsSync(fullLocalPath)) continue;
+
+      try {
+        const stat = fs.statSync(fullLocalPath);
+        if (stat.isDirectory()) {
+          const nested = getAllFiles(fullLocalPath);
+          for (const n of nested) {
+            if (!seen.has(n.filePath)) {
+              seen.add(n.filePath);
+              finalFiles.push(n);
+            }
+          }
+        } else if (stat.isFile()) {
+          if (!seen.has(item.filePath)) {
+            seen.add(item.filePath);
+            finalFiles.push(item);
+          }
+        }
+      } catch (e) {
+        // ignore
+      }
+    }
+
+    return finalFiles;
   } catch (err) {
     debugLog('GIT_ERROR', `Git status failed: ${err.message}`);
     return [];
@@ -671,4 +733,14 @@ async function main() {
   conn.connect(getSshConnectOptions(CONFIG));
 }
 
-main();
+if (require.main === module) {
+  main();
+}
+
+module.exports = {
+  CONFIG,
+  main,
+  getGitChangedFiles,
+  syncUntrackedFiles
+};
+

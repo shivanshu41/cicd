@@ -92,19 +92,19 @@ start_services() {
     print_header "Starting PHC 3D Studio Containers ($mode mode)"
     
     if [ "$mode" = "prod" ]; then
+        print_status "Building production containers before restart (zero-downtime build)..."
+        docker-compose -f docker-compose.prod.yml build
         print_status "Deploying production stack via docker-compose.prod.yml..."
-        docker-compose -f docker-compose.prod.yml down --remove-orphans 2>/dev/null || true
-        docker-compose -f docker-compose.prod.yml build --no-cache
-        docker-compose -f docker-compose.prod.yml up -d
+        docker-compose -f docker-compose.prod.yml up -d --remove-orphans
         
         print_status "Waiting for production containers to reach healthy state..."
         sleep 12
         docker-compose -f docker-compose.prod.yml ps
     else
-        print_status "Deploying development stack..."
-        docker-compose down 2>/dev/null || true
+        print_status "Building development containers before restart..."
         docker-compose build
-        docker-compose up -d
+        print_status "Deploying development stack..."
+        docker-compose up -d --remove-orphans
         
         print_status "Waiting for development containers to boot..."
         sleep 8
