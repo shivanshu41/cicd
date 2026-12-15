@@ -154,7 +154,7 @@ SUPERADMIN_URL=https://superadminphc-3.86.15.220.sslip.io
 ALLOWED_ORIGINS=https://saasphc-3.86.15.220.sslip.io,https://adminphc-3.86.15.220.sslip.io,https://editorphc-3.86.15.220.sslip.io,https://superadminphc-3.86.15.220.sslip.io
 
 # Stripe (Development / Live Mode)
-STRIPE_SECRET_KEY=sk_test_51RsjfaBpf3TDgMOeGjMhtLr7Lbiruwz4MYpuaqJyX0wVVpnVk1ymRYRat8mrQtVd69MGB2scJUxQXbBhAnmHGM6J00WQIyyAOU
+STRIPE_SECRET_KEY=sk_test_51UmZrBGg6TPgMmN4voo81JJbE0gzOm9CZguv8GBbHCZwlj5wlLBScvUb79O6N24zryPu59pTkXojch9PhRiOkiBC00ZKxfzj2d
 STRIPE_WEBHOOK_SECRET=whsec_your_production_webhook_secret
 
 # AWS S3 Asset Acceleration
