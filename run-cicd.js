@@ -233,6 +233,30 @@ function runCommand(scriptName, args) {
   });
 }
 
+// Run a local shell/CLI command and stream output
+function runLocalExec(cmd, args) {
+  return new Promise((resolve, reject) => {
+    log('EXEC', `Executing: ${cmd} ${args.join(' ')}`, colors.cyan);
+
+    const child = spawn(cmd, args, {
+      cwd: ROOT_DIR,
+      stdio: 'inherit',
+      env: process.env,
+      shell: process.platform === 'win32'
+    });
+
+    child.on('close', code => {
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`Command "${cmd} ${args.join(' ')}" exited with error code ${code}`));
+      }
+    });
+
+    child.on('error', err => reject(err));
+  });
+}
+
 function normalizeServiceItem(item, env = {}, cliFlags = {}) {
   const serviceKey = (item.service || item.name || item.key || '').trim().toLowerCase();
   if (!serviceKey) return null;
@@ -468,22 +492,29 @@ async function main() {
   const rawEnv = getConf('env', 'DEPLOY_ENV', cicdEnv.NODE_ENV || 'dev').toLowerCase();
   const deployEnv = (rawEnv === 'prod' || rawEnv === 'production') ? 'prod' : 'dev';
 
-  // Determine Domain Mode ('domain' vs 'free')
+  // Determine Domain Mode ('domain' | 'free' | 'local')
   let domainMode = 'domain';
-  if (cliFlags['free-domain'] || cliFlags.free || cliFlags.mode === 'free' || getConf('mode', 'DOMAIN_MODE', '').toLowerCase() === 'free') {
+  const configuredMode = getConf('mode', 'DOMAIN_MODE', '').toLowerCase();
+  if (cliFlags.local || cliFlags['local-domain'] || cliFlags.mode === 'local' || configuredMode === 'local') {
+    domainMode = 'local';
+  } else if (cliFlags['free-domain'] || cliFlags.free || cliFlags.mode === 'free' || configuredMode === 'free') {
     domainMode = 'free';
-  } else if (cliFlags['target-domain'] || cliFlags.domain || cliFlags.mode === 'domain' || getConf('mode', 'DOMAIN_MODE', '').toLowerCase() === 'domain') {
+  } else if (cliFlags['target-domain'] || cliFlags.domain || cliFlags.mode === 'domain' || configuredMode === 'domain') {
     domainMode = 'domain';
   }
 
-  // Target Server Credentials (read strictly from CLI, process.env, or .env.cicd)
+  const localDomain = getConf('local-domain', 'LOCAL_DOMAIN', 'localhost');
+  const localTunnel = cliFlags.tunnel === true || cliFlags.tunnel === 'true' || getConf('tunnel', 'LOCAL_TUNNEL', 'false') === 'true';
+  const localTunnelDomainMode = (getConf('tunnel-domain-mode', 'LOCAL_TUNNEL_DOMAIN_MODE', 'free')).toLowerCase();
+
+  // Target Server Credentials (required for remote modes or when --tunnel is enabled in local mode)
   const sshHost = getConf('host', 'SSH_HOST', null);
   const sshPort = parseInt(getConf('port', 'SSH_PORT', 22), 10);
   const sshUser = getConf('user', 'SSH_USER', null);
   const sshPass = getConf('pass', 'SSH_PASS', '');
   const sshKey = getConf('key', 'SSH_KEY_PATH', null);
 
-  if (!sshHost || !sshUser || (!sshPass && !sshKey)) {
+  if ((domainMode !== 'local' || localTunnel) && (!sshHost || !sshUser || (!sshPass && !sshKey))) {
     console.error(`\n${colors.red}${colors.bright}✖ Error: Missing required SSH credentials in .env.cicd or CLI flags.${colors.reset}`);
     console.error('Please configure SSH_HOST, SSH_USER, and either SSH_PASS or SSH_KEY_PATH.\n');
     process.exit(1);
@@ -505,7 +536,22 @@ async function main() {
   // Calculate dynamic URLs for each enabled service
   enabledServices.forEach(s => {
     const servicePath = s.path || '';
-    if (domainMode === 'free') {
+    if (domainMode === 'local') {
+      if (localTunnel) {
+        if (localTunnelDomainMode === 'domain') {
+          const hostPart = (s.isApex && !cliFlags['no-apex']) ? targetDomain : `${s.subdomain}.${targetDomain}`;
+          s.publicUrl = `https://${hostPart}${servicePath}`;
+        } else {
+          s.publicUrl = `https://${s.subdomain}-${sshHost}.sslip.io${servicePath}`;
+        }
+      } else {
+        const hostPart = (s.isApex && localDomain === 'localhost')
+          ? 'localhost'
+          : ((s.isApex && !cliFlags['no-apex']) ? localDomain : `${s.subdomain}.${localDomain}`);
+        s.publicUrl = `https://${hostPart}${servicePath}`;
+      }
+      s.localSslUrl = `https://${(s.isApex && localDomain === 'localhost') ? 'localhost' : `${s.subdomain}.${localDomain}`}${servicePath}`;
+    } else if (domainMode === 'free') {
       s.publicUrl = `https://${s.subdomain}-${sshHost}.sslip.io${servicePath}`;
     } else {
       const hostPart = (s.isApex && !cliFlags['no-apex']) ? targetDomain : `${s.subdomain}.${targetDomain}`;
@@ -535,17 +581,30 @@ async function main() {
   // Dynamic CORS Allowed Origins covering all enabled service domains + free sslip domains + localhost
   const corsSet = new Set();
   enabledServices.forEach(s => {
-    if (!s.isApex) {
-      corsSet.add(`https://${s.subdomain}.${targetDomain}`);
-    }
-    corsSet.add(`https://${s.subdomain}-${sshHost}.sslip.io`);
-    if (s.isApex) {
-      corsSet.add(`https://${targetDomain}`);
-      corsSet.add(`https://www.${targetDomain}`);
+    if (domainMode === 'local') {
+      corsSet.add(`https://${s.subdomain}.${localDomain}`);
+      if (s.isApex) {
+        corsSet.add(`https://${localDomain}`);
+        corsSet.add('https://localhost');
+      }
+      corsSet.add(`https://localhost:${s.port}`);
+      if (localTunnel && sshHost) {
+        corsSet.add(`https://${s.subdomain}-${sshHost}.sslip.io`);
+      }
+    } else {
+      if (!s.isApex) {
+        corsSet.add(`https://${s.subdomain}.${targetDomain}`);
+      }
+      corsSet.add(`https://${s.subdomain}-${sshHost}.sslip.io`);
+      if (s.isApex) {
+        corsSet.add(`https://${targetDomain}`);
+        corsSet.add(`https://www.${targetDomain}`);
+      }
     }
     corsSet.add(`http://localhost:${s.port}`);
   });
   corsSet.add('http://localhost:3000');
+  corsSet.add('https://localhost');
   corsSet.add('http://localhost:5173');
   const allowedOrigins = Array.from(corsSet).join(',');
 
@@ -561,14 +620,25 @@ async function main() {
   console.log(`${colors.cyan}${colors.bright}               DUNLIN CI/CD PIPELINE ORCHESTRATOR                             ${colors.reset}`);
   console.log(`${colors.cyan}${colors.bright}==============================================================================${colors.reset}\n`);
 
-  console.log(`  ${colors.bright}Deployment Target:${colors.reset}    ${sshUser}@${sshHost}:${sshPort}`);
-  console.log(`  ${colors.bright}Remote Directory:${colors.reset}     ${remoteDir}`);
-  console.log(`  ${colors.bright}SSH Keep-Alive:${colors.reset}       ${formatDurationHuman(sshKeepAlive)} (${sshKeepAlive} ms)`);
+  const effectiveTargetDomain = domainMode === 'local'
+    ? (localTunnel ? (localTunnelDomainMode === 'domain' ? targetDomain : `${sshHost}.sslip.io`) : localDomain)
+    : (domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain);
+
+  console.log(`  ${colors.bright}Deployment Target:${colors.reset}    ${domainMode === 'local' ? `LOCAL DOCKER${localTunnel ? ` + SSH TUNNEL (${sshUser}@${sshHost})` : ''}` : `${sshUser}@${sshHost}:${sshPort}`}`);
+  if (domainMode !== 'local') {
+    console.log(`  ${colors.bright}Remote Directory:${colors.reset}     ${remoteDir}`);
+    console.log(`  ${colors.bright}SSH Keep-Alive:${colors.reset}       ${formatDurationHuman(sshKeepAlive)} (${sshKeepAlive} ms)`);
+  }
   console.log(`  ${colors.bright}Environment:${colors.reset}          ${colors.green}${deployEnv.toUpperCase()}${colors.reset} (${deployEnv === 'dev' ? 'docker-compose.yml' : 'docker-compose.prod.yml'})`);
-  console.log(`  ${colors.bright}Domain Mode:${colors.reset}          ${colors.magenta}${domainMode.toUpperCase()}${colors.reset} (${domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain})`);
-  console.log(`  ${colors.bright}Clean Deploy:${colors.reset}         ${cleanDeploy ? 'YES' : 'NO'}`);
+  console.log(`  ${colors.bright}Domain Mode:${colors.reset}          ${colors.magenta}${domainMode.toUpperCase()}${colors.reset} (${effectiveTargetDomain})`);
+  if (domainMode !== 'local') {
+    console.log(`  ${colors.bright}Clean Deploy:${colors.reset}         ${cleanDeploy ? 'YES' : 'NO'}`);
+  }
   console.log(`  ${colors.bright}Docker Build:${colors.reset}         ${dockerBuild ? 'YES (--build)' : 'NO'}`);
-  console.log(`  ${colors.bright}Provision SSL:${colors.reset}        ${setupSsl ? 'YES' : 'NO'}`);
+  console.log(`  ${colors.bright}Provision SSL:${colors.reset}        ${setupSsl ? (domainMode === 'local' ? 'YES (Local Caddy/mkcert)' : 'YES') : 'NO'}`);
+  if (domainMode === 'local') {
+    console.log(`  ${colors.bright}Public Tunnel:${colors.reset}        ${localTunnel ? `YES (Self-hosted SSH via ${sshHost})` : 'NO (Local-only HTTPS)'}`);
+  }
   console.log(`\n  ${colors.bright}Dynamically Configured Services & Port Routing (${enabledServices.length} active):${colors.reset}`);
   enabledServices.forEach(s => {
     const icon = s.key === 'web' ? '🌐' : s.key === 'api' ? '⚙️ ' : s.key === 'admin' ? '📊' : s.key === 'editor' ? '🎨' : s.key === 'superadmin' ? '🛡️ ' : '📦';
@@ -589,7 +659,7 @@ async function main() {
   if (deployEnv === 'dev') {
     // 1. Root .env
     const rootEnvUpdates = {
-      TARGET_DOMAIN: domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain,
+      TARGET_DOMAIN: effectiveTargetDomain,
       ALLOWED_ORIGINS: allowedOrigins
     };
     enabledServices.forEach(s => {
@@ -597,6 +667,10 @@ async function main() {
       rootEnvUpdates[`${s.prefix}_URL`] = s.publicUrl;
       if (s.isApex) rootEnvUpdates.PORT = s.port;
     });
+    if (storeUrl) {
+      rootEnvUpdates.NEXT_PUBLIC_APP_URL = storeUrl;
+      rootEnvUpdates.VITE_API_ORIGIN = storeUrl;
+    }
     if (apiUrl) rootEnvUpdates.NEXT_PUBLIC_API_URL = apiUrl;
     if (adminUrl) rootEnvUpdates.NEXT_PUBLIC_ADMIN_URL = adminUrl;
     if (editorUrl) rootEnvUpdates.NEXT_PUBLIC_EDITOR_URL = editorUrl;
@@ -715,9 +789,9 @@ async function main() {
   }
 
   // ----------------------------------------------------------------------------
-  // STEP 2: Upload Files to Target Server
+  // STEP 2: Upload Files to Target Server (Skipped in 'local' mode)
   // ----------------------------------------------------------------------------
-  if (!cliFlags['skip-upload']) {
+  if (domainMode !== 'local' && !cliFlags['skip-upload']) {
     console.log(`\n${colors.bright}------------------------------------------------------------------------------${colors.reset}`);
     log('STEP 2', `Uploading files to ${sshUser}@${sshHost}:${remoteDir}...`, colors.cyan);
     console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}\n`);
@@ -738,71 +812,101 @@ async function main() {
   }
 
   // ----------------------------------------------------------------------------
-  // STEP 3: Start Services via PM2 and Docker Compose
+  // STEP 3: Start Services (Local Docker Compose or Remote PM2 + Docker Compose)
   // ----------------------------------------------------------------------------
   if (!cliFlags['skip-server']) {
-    console.log(`\n${colors.bright}------------------------------------------------------------------------------${colors.reset}`);
-    log('STEP 3', `Starting PM2 & Docker Compose stack (${deployEnv === 'dev' ? 'docker-compose.yml' : 'docker-compose.prod.yml'})...`, colors.cyan);
-    console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}\n`);
+    const composeFile = deployEnv === 'dev' ? 'docker-compose.yml' : 'docker-compose.prod.yml';
+    if (domainMode === 'local') {
+      console.log(`\n${colors.bright}------------------------------------------------------------------------------${colors.reset}`);
+      log('STEP 3', `Starting local Docker Compose stack (${composeFile})...`, colors.cyan);
+      console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}\n`);
 
-    const serverArgs = [
-      `--host=${sshHost}`,
-      `--user=${sshUser}`,
-      `--port=${sshPort}`,
-      `--dest=${remoteDir}`,
-      `--env=${deployEnv}`,
-      `--file=${deployEnv === 'dev' ? 'docker-compose.yml' : 'docker-compose.prod.yml'}`,
-      `--keep-alive=${sshKeepAlive}`
-    ];
-    if (sshKey) serverArgs.push(`--key=${sshKey}`);
-    if (sshPass) serverArgs.push(`--pass=${sshPass}`);
-    if (dockerBuild) serverArgs.push('--build');
-    if (cleanDeploy) serverArgs.push('--clean');
+      const composeArgs = ['compose', '-f', composeFile, 'up', '-d'];
+      if (dockerBuild) composeArgs.push('--build');
+      await runLocalExec('docker', composeArgs);
+    } else {
+      console.log(`\n${colors.bright}------------------------------------------------------------------------------${colors.reset}`);
+      log('STEP 3', `Starting PM2 & Docker Compose stack (${composeFile})...`, colors.cyan);
+      console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}\n`);
 
-    // Dynamically forward all discovered service ports to PM2 server manager
-    enabledServices.forEach(s => {
-      serverArgs.push(`--${s.key}-port=${s.port}`);
-    });
+      const serverArgs = [
+        `--host=${sshHost}`,
+        `--user=${sshUser}`,
+        `--port=${sshPort}`,
+        `--dest=${remoteDir}`,
+        `--env=${deployEnv}`,
+        `--file=${composeFile}`,
+        `--keep-alive=${sshKeepAlive}`
+      ];
+      if (sshKey) serverArgs.push(`--key=${sshKey}`);
+      if (sshPass) serverArgs.push(`--pass=${sshPass}`);
+      if (dockerBuild) serverArgs.push('--build');
+      if (cleanDeploy) serverArgs.push('--clean');
 
-    await runCommand('start-server-pm2.js', serverArgs);
+      // Dynamically forward all discovered service ports to PM2 server manager
+      enabledServices.forEach(s => {
+        serverArgs.push(`--${s.key}-port=${s.port}`);
+      });
+
+      await runCommand('start-server-pm2.js', serverArgs);
+    }
   }
 
   // ----------------------------------------------------------------------------
-  // STEP 4: Setup Nginx Reverse Proxy and SSL Certificates
+  // STEP 4: Setup Reverse Proxy and SSL Certificates
   // ----------------------------------------------------------------------------
   if (setupSsl) {
-    console.log(`\n${colors.bright}------------------------------------------------------------------------------${colors.reset}`);
-    log('STEP 4', `Configuring Nginx Reverse Proxy & SSL (${domainMode === 'free' ? 'free sslip.io' : targetDomain})...`, colors.cyan);
-    console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}\n`);
+    if (domainMode === 'local') {
+      console.log(`\n${colors.bright}------------------------------------------------------------------------------${colors.reset}`);
+      log('STEP 4', `Configuring Local HTTPS Reverse Proxy & SSL (${localDomain})...`, colors.cyan);
+      console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}\n`);
 
-    const sslArgs = [
-      `--host=${sshHost}`,
-      `--user=${sshUser}`,
-      `--port=${sshPort}`,
-      `--keep-alive=${sshKeepAlive}`
-    ];
-    if (sshKey) sslArgs.push(`--key=${sshKey}`);
-    if (sshPass) sslArgs.push(`--pass=${sshPass}`);
+      const localSslArgs = [
+        `--local-domain=${localDomain}`,
+        `--services=${enabledServices.map(s => s.key).join(',')}`
+      ];
+      enabledServices.forEach(s => {
+        localSslArgs.push(`--${s.key}-port=${s.port}`);
+        localSslArgs.push(`--${s.key}-sub=${s.subdomain}`);
+        if (s.isApex) localSslArgs.push(`--${s.key}-apex=true`);
+        if (s.path) localSslArgs.push(`--${s.key}-path=${s.path}`);
+      });
 
-    if (domainMode === 'free') {
-      sslArgs.push('--free-domain');
+      await runCommand('setup-local-ssl.js', localSslArgs);
     } else {
-      sslArgs.push(`--target-domain=${targetDomain}`);
-      sslArgs.push(`--email=${sslEmail}`);
+      console.log(`\n${colors.bright}------------------------------------------------------------------------------${colors.reset}`);
+      log('STEP 4', `Configuring Nginx Reverse Proxy & SSL (${domainMode === 'free' ? 'free sslip.io' : targetDomain})...`, colors.cyan);
+      console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}\n`);
+
+      const sslArgs = [
+        `--host=${sshHost}`,
+        `--user=${sshUser}`,
+        `--port=${sshPort}`,
+        `--keep-alive=${sshKeepAlive}`
+      ];
+      if (sshKey) sslArgs.push(`--key=${sshKey}`);
+      if (sshPass) sslArgs.push(`--pass=${sshPass}`);
+
+      if (domainMode === 'free') {
+        sslArgs.push('--free-domain');
+      } else {
+        sslArgs.push(`--target-domain=${targetDomain}`);
+        sslArgs.push(`--email=${sslEmail}`);
+      }
+
+      // Dynamically forward all discovered services to SSL & reverse proxy manager
+      sslArgs.push(`--services=${enabledServices.map(s => s.key).join(',')}`);
+      enabledServices.forEach(s => {
+        sslArgs.push(`--${s.key}-port=${s.port}`);
+        sslArgs.push(`--${s.key}-sub=${s.subdomain}`);
+        sslArgs.push(`--${s.key}-enabled=true`);
+        if (s.isApex) sslArgs.push(`--${s.key}-apex=true`);
+        if (s.path) sslArgs.push(`--${s.key}-path=${s.path}`);
+        if (s.clientMaxBodySize) sslArgs.push(`--${s.key}-body-size=${s.clientMaxBodySize}`);
+      });
+
+      await runCommand('setup-ssl-domain.js', sslArgs);
     }
-
-    // Dynamically forward all discovered services to SSL & reverse proxy manager
-    sslArgs.push(`--services=${enabledServices.map(s => s.key).join(',')}`);
-    enabledServices.forEach(s => {
-      sslArgs.push(`--${s.key}-port=${s.port}`);
-      sslArgs.push(`--${s.key}-sub=${s.subdomain}`);
-      sslArgs.push(`--${s.key}-enabled=true`);
-      if (s.isApex) sslArgs.push(`--${s.key}-apex=true`);
-      if (s.path) sslArgs.push(`--${s.key}-path=${s.path}`);
-      if (s.clientMaxBodySize) sslArgs.push(`--${s.key}-body-size=${s.clientMaxBodySize}`);
-    });
-
-    await runCommand('setup-ssl-domain.js', sslArgs);
   }
 
   // ----------------------------------------------------------------------------
@@ -813,13 +917,46 @@ async function main() {
   console.log(`${colors.green}${colors.bright}==============================================================================${colors.reset}\n`);
   console.log(`  ${colors.bright}Deployed Environment:${colors.reset}  ${deployEnv.toUpperCase()}`);
   console.log(`  ${colors.bright}Deployed Mode:${colors.reset}         ${domainMode.toUpperCase()}`);
-  console.log(`  ${colors.bright}Target Server:${colors.reset}         ${sshUser}@${sshHost}`);
+  console.log(`  ${colors.bright}Target Server:${colors.reset}         ${domainMode === 'local' ? 'Local Docker' : `${sshUser}@${sshHost}`}`);
   console.log(`\n  ${colors.bright}Active Service URLs & Host Ports (${enabledServices.length} total):${colors.reset}`);
   enabledServices.forEach(s => {
     const icon = s.key === 'web' ? '🌐' : s.key === 'api' ? '⚙️ ' : s.key === 'admin' ? '📊' : s.key === 'editor' ? '🎨' : s.key === 'superadmin' ? '🛡️ ' : '📦';
-    console.log(`    - ${icon} ${s.name.padEnd(16)}: ${colors.cyan}${s.publicUrl}${colors.reset} (Port ${s.port})`);
+    const extra = (domainMode === 'local' && localTunnel && s.localSslUrl) ? ` | Local: ${s.localSslUrl}` : '';
+    console.log(`    - ${icon} ${s.name.padEnd(16)}: ${colors.cyan}${s.publicUrl}${colors.reset} (Port ${s.port}${extra})`);
   });
   console.log('');
+
+  // ----------------------------------------------------------------------------
+  // STEP 5 (Optional): Start Self-Hosted SSH Reverse Tunnel in 'local' mode
+  // ----------------------------------------------------------------------------
+  if (domainMode === 'local' && localTunnel) {
+    console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}`);
+    log('STEP 5', `Starting Self-Hosted Public HTTPS Tunnel via ${sshUser}@${sshHost}...`, colors.cyan);
+    console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}\n`);
+
+    const tunnelArgs = [
+      `--host=${sshHost}`,
+      `--user=${sshUser}`,
+      `--port=${sshPort}`,
+      `--tunnel-domain-mode=${localTunnelDomainMode}`,
+      `--target-domain=${targetDomain}`,
+      `--email=${sslEmail}`,
+      `--services=${enabledServices.map(s => s.key).join(',')}`
+    ];
+    if (sshKey) tunnelArgs.push(`--key=${sshKey}`);
+    if (sshPass) tunnelArgs.push(`--pass=${sshPass}`);
+    if (!setupSsl) tunnelArgs.push('--skip-ssl');
+
+    enabledServices.forEach(s => {
+      tunnelArgs.push(`--${s.key}-port=${s.port}`);
+      tunnelArgs.push(`--${s.key}-sub=${s.subdomain}`);
+      if (s.isApex) tunnelArgs.push(`--${s.key}-apex=true`);
+      if (s.path) tunnelArgs.push(`--${s.key}-path=${s.path}`);
+      if (s.clientMaxBodySize) tunnelArgs.push(`--${s.key}-body-size=${s.clientMaxBodySize}`);
+    });
+
+    await runCommand('local-tunnel.js', tunnelArgs);
+  }
 }
 
 main().catch(err => {
