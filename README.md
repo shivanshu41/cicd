@@ -1,6 +1,6 @@
 # Dunlin CI/CD
 
-A modular, self-hosted CI/CD deployment toolkit for multi-service Docker Compose stacks—supporting remote VPS/EC2 deployments (SSH streaming, PM2 supervision, Nginx + Let's Encrypt SSL) as well as 100% self-hosted local Docker deployments with local HTTPS (`Caddy` + `mkcert`) and optional SSH reverse tunneling.
+A modular CI/CD deployment toolkit for multi-service Docker Compose stacks—supporting remote VPS/EC2 deployments (SSH streaming, PM2 supervision, Nginx + Let's Encrypt SSL) as well as local Docker deployments with local HTTPS (`Caddy` + `mkcert`) and optional Cloudflare Tunnel (`cloudflared`) public HTTPS URLs.
 
 Repository: [https://github.com/shivanshu41/cicd.git](https://github.com/shivanshu41/cicd.git)
 
@@ -24,7 +24,7 @@ scripts/
 ├── start-server-pm2.js                  # Remote Docker Compose & PM2 supervision
 ├── setup-ssl-domain.js                  # Remote Nginx reverse proxy & Certbot SSL
 ├── setup-local-ssl.js                   # Local Caddy + mkcert HTTPS reverse proxy
-├── local-tunnel.js                      # Self-hosted SSH reverse tunnel + Nginx/SSL
+├── local-tunnel.js                      # Cloudflared HTTPS tunnel manager (Docker)
 ├── validate-env.js                      # Environment file integrity validator
 ├── harden-ec2-host.sh                   # EC2 Docker/Seccomp/AppArmor/iptables hardening
 └── ... (SSH diagnostics & test utilities)
@@ -156,37 +156,30 @@ If `SERVICES_FILE` is omitted, `run-cicd.js` falls back to inline `SERVICES` (e.
 - **Fallback — Caddy Internal CA (when `mkcert` is not installed):**
   - Caddy uses `tls internal`, which works immediately over HTTPS but shows a self-signed browser warning until you trust Caddy's root CA on your machine:
     ```powershell
-    # Windows (PowerShell)
+    # Windows (PowerShell / Git Bash)
     docker cp dunlin-local-ssl:/data/caddy/pki/authorities/local/root.crt .cicd-local/caddy-root.crt
-    certutil -user -addstore Root .cicd-local\caddy-root.crt
+    certutil -user -addstore Root ".cicd-local/caddy-root.crt"
     ```
 - **Port Conflicts (`80` / `443`):**
   - If host port `80` is already allocated (e.g., Windows `HTTP.sys` or Traefik), `setup-local-ssl.js` automatically skips binding `:80` and binds HTTPS only.
   - If port `443` is also occupied, set `LOCAL_HTTPS_PORT=8443` in `.env.cicd` (or pass `--local-https-port=8443`) and access your services at `https://localhost:8443`, `https://agent.localhost:8443`, etc.
 
-### Option B: Self-Hosted Public HTTPS Tunnel (`--tunnel` / `LOCAL_TUNNEL=true`)
+### Option B: Public HTTPS Tunnel via `cloudflared` (`--tunnel` / `LOCAL_TUNNEL=true`)
 
-Browsers on **arbitrary Windows, Mac, Linux, or mobile devices** only trust certificates signed by a public CA (such as Let's Encrypt) out of the box—public CAs cannot issue certificates for `localhost`.
+Browsers on **arbitrary Windows, Mac, Linux, or mobile devices** only trust certificates signed by a public CA out of the box—which cannot be issued for `localhost`.
 
-If you want a **100% self-hosted public HTTPS URL** that every device trusts with zero client CA setup (and no Cloudflare/ngrok dependency):
+Use `cloudflared` (running inside Docker—no local binary install needed and no `SSH_HOST` required):
 
 ```bash
 npm run cicd:local:tunnel
 ```
 
-Or in `.env.cicd`:
-
-```ini
-DOMAIN_MODE=local
-LOCAL_TUNNEL=true
-LOCAL_TUNNEL_DOMAIN_MODE=free   # 'free' (sslip.io) or 'domain' (TARGET_DOMAIN)
-LOCAL_TUNNEL_PORT_OFFSET=0      # Set e.g. 10000 if SSH_HOST already uses ports 3000/4000/5173
-```
-
-How it works:
-1. `run-cicd.js` syncs `.env` with the public tunnel URLs (`https://<subdomain>-<SSH_HOST>.sslip.io` or `https://<subdomain>.<TARGET_DOMAIN>`) and builds/starts your local Docker Compose stack.
-2. `local-tunnel.js` connects to `SSH_HOST` via `ssh2`, opens reverse port forwards (`127.0.0.1:<remotePort>` -> local `127.0.0.1:<localPort>`), and runs `setup-ssl-domain.js` on `SSH_HOST` to provision Nginx + Let's Encrypt SSL.
-3. Traffic flows: `Browser -> SSH_HOST (Nginx + Let's Encrypt) -> SSH Reverse Tunnel -> Local Docker`.
+1. **Quick Tunnel (Zero Config, No Token Needed):**
+   - Leave `CLOUDFLARE_TUNNEL_TOKEN` empty in `.env.cicd`.
+   - `local-tunnel.js` spins up `cloudflare/cloudflared:latest` containers, captures the `https://<random>.trycloudflare.com` URLs, and syncs them into `.env` before `docker compose up -d`.
+2. **Named Tunnel (Recommended for Stable URLs & SSE):**
+   - Create a tunnel in Cloudflare Zero Trust (**Networks → Tunnels**) and map your public hostnames to `http://host.docker.internal:3000`, `http://host.docker.internal:4000`, and `http://host.docker.internal:5173`.
+   - Set `CLOUDFLARE_TUNNEL_TOKEN` (and `CLOUDFLARE_TUNNEL_DOMAIN` / `CLOUDFLARE_TUNNEL_SUBDOMAIN_PREFIX`) in `.env.cicd`.
 
 You can also run the tunnel standalone anytime:
 
@@ -196,7 +189,7 @@ npm run cicd:tunnel
 
 ---
 
-## Remote Server Requirements (`domain` / `free` / `--tunnel`)
+## Remote Server Requirements (`domain` / `free`)
 
 1. **OS:** Ubuntu 20.04+ or Debian 11+
 2. **Firewall / Security Group Ports:**
@@ -210,43 +203,54 @@ npm run cicd:tunnel
 
 ## Configuration Reference (`.env.cicd`)
 
-```ini
-# Environment ('dev' -> docker-compose.yml | 'prod' -> docker-compose.prod.yml)
-DEPLOY_ENV=dev
-NODE_ENV=development
+### 1. Environment & Domain Routing
 
-# Domain Mode ('domain' | 'free' | 'local')
-DOMAIN_MODE=free
-TARGET_DOMAIN=dunlin.io
-SSL_EMAIL=admin@dunlin.io
+| Variable | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `DEPLOY_ENV` | No | `dev` | `dev` (`docker-compose.yml`) or `prod` / `production` (`docker-compose.prod.yml`). |
+| `NODE_ENV` | No | `development` | Node environment (`development` or `production`). |
+| `DOMAIN_MODE` | No | `free` | Routing mode: `domain` (custom domain), `free` (`sslip.io`), or `local` (local Docker + SSL). |
+| `TARGET_DOMAIN` | If `DOMAIN_MODE=domain` | `dunlin.io` | Base apex domain for `domain` mode (e.g., `dunlin.io`). |
+| `SSL_EMAIL` | If `DOMAIN_MODE=domain` | `admin@<TARGET_DOMAIN>` | Email used for Let's Encrypt / Certbot registration & renewal notices. |
 
-# Local Mode Options (when DOMAIN_MODE=local)
-LOCAL_DOMAIN=localhost
-LOCAL_HTTP_PORT=80
-LOCAL_HTTPS_PORT=443
-LOCAL_TUNNEL=false
-LOCAL_TUNNEL_DOMAIN_MODE=free
-LOCAL_TUNNEL_PORT_OFFSET=0
+### 2. Local Mode & Cloudflared Tunnel (`DOMAIN_MODE=local`)
 
-# Target Server SSH (required for 'domain', 'free', or 'local' with LOCAL_TUNNEL=true)
-SSH_HOST=3.86.15.220
-SSH_PORT=22
-SSH_USER=ubuntu
-SSH_KEY_PATH=phc-saas-dev.pem
-SSH_PASS=
-REMOTE_DIR=/home/ubuntu/faster-fixes
-SSH_KEEP_ALIVE=7200000
+| Variable | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `LOCAL_DOMAIN` | No | `localhost` | Local domain suffix (`https://<subdomain>.<LOCAL_DOMAIN>`). |
+| `LOCAL_HTTP_PORT` | No | `80` | Host HTTP port for local Caddy proxy (skipped automatically if already in use). |
+| `LOCAL_HTTPS_PORT` | No | `443` | Host HTTPS port for local Caddy proxy (e.g., set `8443` if `443` is busy). |
+| `LOCAL_TUNNEL` | No | `false` | Set `true` (or pass `--tunnel`) to expose local Docker over `cloudflared` HTTPS. |
+| `CLOUDFLARE_TUNNEL_TOKEN` | No | *(empty)* | Named tunnel token from Cloudflare Zero Trust. Leave empty for Quick Tunnels (`*.trycloudflare.com`). |
+| `CLOUDFLARE_TUNNEL_DOMAIN` | If token set | `<TARGET_DOMAIN>` | Domain mapped to your Named Cloudflare Tunnel (e.g., `dunlin.io`). |
+| `CLOUDFLARE_TUNNEL_SUBDOMAIN_PREFIX` | No | *(empty)* | Optional prefix for Named Tunnel subdomains (e.g., `local-` → `local-feedback.dunlin.io`). |
 
-# Service Discovery
-SERVICES_FILE=cicd.services.json
+### 3. Remote Server SSH (`DOMAIN_MODE=domain` or `free`)
 
-# Pipeline Flags
-CLEAN_DEPLOY=true
-DOCKER_BUILD=true
-QUICK_SYNC=false
-SETUP_SSL=true
-VERBOSE=false
-```
+*Not required when `DOMAIN_MODE=local`.*
+
+| Variable | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `SSH_HOST` | Remote modes | — | Public IPv4 address or hostname of target VPS/EC2. |
+| `SSH_PORT` | No | `22` | SSH daemon port. |
+| `SSH_USER` | Remote modes | — | Remote sudo user (`ubuntu`, `debian`, `ec2-user`, `root`). |
+| `SSH_KEY_PATH` | Key auth | — | Path to private key (`.pem` / `id_rsa`). Required unless `SSH_PASS` is set. |
+| `SSH_PASS` | Password auth | *(empty)* | SSH password if not using `SSH_KEY_PATH`. |
+| `REMOTE_DIR` | No | `/home/<SSH_USER>/phc_commerce` | Target deployment directory on the remote server. |
+| `SSH_KEEP_ALIVE` | No | `7200000` | SSH keep-alive interval in ms (supports `2h`, `120m`, `7200s`). |
+
+### 4. Service Discovery & Pipeline Flags
+
+| Variable | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `SERVICES_FILE` | No | `cicd.services.json` | Path to JSON file defining services, ports, and subdomains. |
+| `SERVICES` | No | *(auto)* | Inline shorthand (e.g., `web:3000@feedback, agent:4000@agent`) if no JSON file is used. |
+| `<SERVICE>_PORT` / `_SUBDOMAIN` / `_ENABLED` / `_PATH` | No | — | Per-service env overrides (e.g., `WEB_PORT=3000`, `AGENT_BACKEND_ENABLED=false`). |
+| `CLEAN_DEPLOY` | No | `true` | Clean remote `REMOTE_DIR` before extracting new archive (remote modes). |
+| `DOCKER_BUILD` | No | `true` | Pass `--build` to `docker compose up -d`. |
+| `QUICK_SYNC` | No | `false` | Upload only modified files via SFTP instead of full tar stream (remote modes). |
+| `SETUP_SSL` | No | `true` | Provision Nginx + Certbot (remote) or Caddy + `mkcert` (local). |
+| `VERBOSE` | No | `false` | Print detailed execution traces. |
 
 ---
 
@@ -262,7 +266,7 @@ flowchart TD
     C -- "local" --> G["Step 3: Local docker compose up -d"]
     G --> H["Step 4: Local Caddy + mkcert SSL (setup-local-ssl.js)"]
     H --> I{"LOCAL_TUNNEL=true?"}
-    I -- "Yes" --> J["Step 5: Self-hosted SSH reverse tunnel (local-tunnel.js)"]
+    I -- "Yes" --> J["Step 5: Cloudflared tunnel (local-tunnel.js)"]
     I -- "No" --> K["Done (https://localhost)"]
 ```
 

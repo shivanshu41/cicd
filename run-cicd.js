@@ -505,16 +505,17 @@ async function main() {
 
   const localDomain = getConf('local-domain', 'LOCAL_DOMAIN', 'localhost');
   const localTunnel = cliFlags.tunnel === true || cliFlags.tunnel === 'true' || getConf('tunnel', 'LOCAL_TUNNEL', 'false') === 'true';
-  const localTunnelDomainMode = (getConf('tunnel-domain-mode', 'LOCAL_TUNNEL_DOMAIN_MODE', 'free')).toLowerCase();
+  const cfToken = getConf('cf-token', 'CLOUDFLARE_TUNNEL_TOKEN', '');
+  const cfSubPrefix = getConf('cf-sub-prefix', 'CLOUDFLARE_TUNNEL_SUBDOMAIN_PREFIX', '');
 
-  // Target Server Credentials (required for remote modes or when --tunnel is enabled in local mode)
+  // Target Server Credentials (required for remote modes 'domain' and 'free')
   const sshHost = getConf('host', 'SSH_HOST', null);
   const sshPort = parseInt(getConf('port', 'SSH_PORT', 22), 10);
   const sshUser = getConf('user', 'SSH_USER', null);
   const sshPass = getConf('pass', 'SSH_PASS', '');
   const sshKey = getConf('key', 'SSH_KEY_PATH', null);
 
-  if ((domainMode !== 'local' || localTunnel) && (!sshHost || !sshUser || (!sshPass && !sshKey))) {
+  if (domainMode !== 'local' && (!sshHost || !sshUser || (!sshPass && !sshKey))) {
     console.error(`\n${colors.red}${colors.bright}✖ Error: Missing required SSH credentials in .env.cicd or CLI flags.${colors.reset}`);
     console.error('Please configure SSH_HOST, SSH_USER, and either SSH_PASS or SSH_KEY_PATH.\n');
     process.exit(1);
@@ -526,6 +527,7 @@ async function main() {
 
   // Target Root Domain
   const targetDomain = getConf('target-domain', 'TARGET_DOMAIN', 'dunlin.io');
+  const cfDomain = getConf('cf-domain', 'CLOUDFLARE_TUNNEL_DOMAIN', targetDomain);
   const sslEmail = getConf('email', 'SSL_EMAIL', `admin@${targetDomain}`);
 
   // Dynamic Service Discovery from .env.cicd, process.env, and CLI
@@ -533,16 +535,44 @@ async function main() {
   const services = getDiscoveredServices(ROOT_DIR, mergedEnv, cliFlags);
   const enabledServices = services.filter(s => s.enabled);
 
+  const dryRun = cliFlags['dry-run'] === true || cliFlags['dry-run'] === 'true';
+  const syncOnly = cliFlags['sync-only'] === true || cliFlags['sync-only'] === 'true';
+
+  // Start Cloudflared Quick Tunnels early if in local+tunnel mode without a named token,
+  // so the generated trycloudflare.com URLs can be synced into .env and Docker build args.
+  let quickTunnelUrls = {};
+  if (domainMode === 'local' && localTunnel && !cfToken && !dryRun && !syncOnly) {
+    console.log(`\n${colors.bright}------------------------------------------------------------------------------${colors.reset}`);
+    log('TUNNEL', 'Starting Cloudflared Quick Tunnels to obtain live HTTPS URLs...', colors.cyan);
+    console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}\n`);
+
+    const quickArgs = ['--quick', `--services=${enabledServices.map(s => s.key).join(',')}`];
+    enabledServices.forEach(s => {
+      quickArgs.push(`--${s.key}-port=${s.port}`);
+      quickArgs.push(`--${s.key}-sub=${s.subdomain}`);
+      if (s.isApex) quickArgs.push(`--${s.key}-apex=true`);
+      if (s.path) quickArgs.push(`--${s.key}-path=${s.path}`);
+    });
+    await runCommand('local-tunnel.js', quickArgs);
+
+    const urlsPath = path.resolve(ROOT_DIR, '.cicd-local', 'tunnel-urls.json');
+    if (fs.existsSync(urlsPath)) {
+      quickTunnelUrls = JSON.parse(fs.readFileSync(urlsPath, 'utf8'));
+    }
+  }
+
   // Calculate dynamic URLs for each enabled service
   enabledServices.forEach(s => {
     const servicePath = s.path || '';
     if (domainMode === 'local') {
       if (localTunnel) {
-        if (localTunnelDomainMode === 'domain') {
-          const hostPart = (s.isApex && !cliFlags['no-apex']) ? targetDomain : `${s.subdomain}.${targetDomain}`;
+        if (cfToken) {
+          const hostPart = (s.isApex && !cfSubPrefix && !cliFlags['no-apex'])
+            ? cfDomain
+            : `${cfSubPrefix}${s.subdomain}.${cfDomain}`;
           s.publicUrl = `https://${hostPart}${servicePath}`;
         } else {
-          s.publicUrl = `https://${s.subdomain}-${sshHost}.sslip.io${servicePath}`;
+          s.publicUrl = quickTunnelUrls[s.key] || `https://<quick-tunnel-${s.key}>.trycloudflare.com${servicePath}`;
         }
       } else {
         const hostPart = (s.isApex && localDomain === 'localhost')
@@ -588,8 +618,10 @@ async function main() {
         corsSet.add('https://localhost');
       }
       corsSet.add(`https://localhost:${s.port}`);
-      if (localTunnel && sshHost) {
-        corsSet.add(`https://${s.subdomain}-${sshHost}.sslip.io`);
+      if (localTunnel && s.publicUrl && !s.publicUrl.includes('<quick-tunnel-')) {
+        try {
+          corsSet.add(new URL(s.publicUrl).origin);
+        } catch (_) {}
       }
     } else {
       if (!s.isApex) {
@@ -613,18 +645,16 @@ async function main() {
   const dockerBuild = cliFlags.build !== undefined ? (cliFlags.build === true || cliFlags.build === 'true') : (getConf('build', 'DOCKER_BUILD', 'true') === 'true');
   const quickSync = cliFlags.quick !== undefined ? (cliFlags.quick === true || cliFlags.quick === 'true') : (getConf('quick', 'QUICK_SYNC', 'false') === 'true');
   const setupSsl = cliFlags['skip-ssl'] ? false : (getConf('setup-ssl', 'SETUP_SSL', 'true') === 'true');
-  const dryRun = cliFlags['dry-run'] === true || cliFlags['dry-run'] === 'true';
-  const syncOnly = cliFlags['sync-only'] === true || cliFlags['sync-only'] === 'true';
 
   console.log(`\n${colors.cyan}${colors.bright}==============================================================================${colors.reset}`);
   console.log(`${colors.cyan}${colors.bright}               DUNLIN CI/CD PIPELINE ORCHESTRATOR                             ${colors.reset}`);
   console.log(`${colors.cyan}${colors.bright}==============================================================================${colors.reset}\n`);
 
   const effectiveTargetDomain = domainMode === 'local'
-    ? (localTunnel ? (localTunnelDomainMode === 'domain' ? targetDomain : `${sshHost}.sslip.io`) : localDomain)
+    ? (localTunnel ? (cfToken ? cfDomain : 'trycloudflare.com') : localDomain)
     : (domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain);
 
-  console.log(`  ${colors.bright}Deployment Target:${colors.reset}    ${domainMode === 'local' ? `LOCAL DOCKER${localTunnel ? ` + SSH TUNNEL (${sshUser}@${sshHost})` : ''}` : `${sshUser}@${sshHost}:${sshPort}`}`);
+  console.log(`  ${colors.bright}Deployment Target:${colors.reset}    ${domainMode === 'local' ? `LOCAL DOCKER${localTunnel ? ` + CLOUDFLARED (${cfToken ? 'Named Tunnel' : 'Quick Tunnel'})` : ''}` : `${sshUser}@${sshHost}:${sshPort}`}`);
   if (domainMode !== 'local') {
     console.log(`  ${colors.bright}Remote Directory:${colors.reset}     ${remoteDir}`);
     console.log(`  ${colors.bright}SSH Keep-Alive:${colors.reset}       ${formatDurationHuman(sshKeepAlive)} (${sshKeepAlive} ms)`);
@@ -637,7 +667,7 @@ async function main() {
   console.log(`  ${colors.bright}Docker Build:${colors.reset}         ${dockerBuild ? 'YES (--build)' : 'NO'}`);
   console.log(`  ${colors.bright}Provision SSL:${colors.reset}        ${setupSsl ? (domainMode === 'local' ? 'YES (Local Caddy/mkcert)' : 'YES') : 'NO'}`);
   if (domainMode === 'local') {
-    console.log(`  ${colors.bright}Public Tunnel:${colors.reset}        ${localTunnel ? `YES (Self-hosted SSH via ${sshHost})` : 'NO (Local-only HTTPS)'}`);
+    console.log(`  ${colors.bright}Public Tunnel:${colors.reset}        ${localTunnel ? `YES (Cloudflared ${cfToken ? `Named -> ${cfDomain}` : 'Quick Tunnel'})` : 'NO (Local-only HTTPS)'}`);
   }
   console.log(`\n  ${colors.bright}Dynamically Configured Services & Port Routing (${enabledServices.length} active):${colors.reset}`);
   enabledServices.forEach(s => {
@@ -931,35 +961,14 @@ async function main() {
   console.log('');
 
   // ----------------------------------------------------------------------------
-  // STEP 5 (Optional): Start Self-Hosted SSH Reverse Tunnel in 'local' mode
+  // STEP 5 (Optional): Start Named Cloudflared Tunnel in 'local' mode
   // ----------------------------------------------------------------------------
-  if (domainMode === 'local' && localTunnel) {
+  if (domainMode === 'local' && localTunnel && cfToken) {
     console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}`);
-    log('STEP 5', `Starting Self-Hosted Public HTTPS Tunnel via ${sshUser}@${sshHost}...`, colors.cyan);
+    log('STEP 5', `Starting Named Cloudflared Tunnel (${cfDomain})...`, colors.cyan);
     console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}\n`);
 
-    const tunnelArgs = [
-      `--host=${sshHost}`,
-      `--user=${sshUser}`,
-      `--port=${sshPort}`,
-      `--tunnel-domain-mode=${localTunnelDomainMode}`,
-      `--target-domain=${targetDomain}`,
-      `--email=${sslEmail}`,
-      `--services=${enabledServices.map(s => s.key).join(',')}`
-    ];
-    if (sshKey) tunnelArgs.push(`--key=${sshKey}`);
-    if (sshPass) tunnelArgs.push(`--pass=${sshPass}`);
-    if (!setupSsl) tunnelArgs.push('--skip-ssl');
-
-    enabledServices.forEach(s => {
-      tunnelArgs.push(`--${s.key}-port=${s.port}`);
-      tunnelArgs.push(`--${s.key}-sub=${s.subdomain}`);
-      if (s.isApex) tunnelArgs.push(`--${s.key}-apex=true`);
-      if (s.path) tunnelArgs.push(`--${s.key}-path=${s.path}`);
-      if (s.clientMaxBodySize) tunnelArgs.push(`--${s.key}-body-size=${s.clientMaxBodySize}`);
-    });
-
-    await runCommand('local-tunnel.js', tunnelArgs);
+    await runCommand('local-tunnel.js', [`--cf-token=${cfToken}`]);
   }
 }
 
