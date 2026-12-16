@@ -1,6 +1,6 @@
 # Dunlin CI/CD
 
-A modular, automated CI/CD deployment toolkit and cloud infrastructure suite for multi-service Docker Compose stacks, PM2 process supervision, and automated Nginx reverse proxy + Let's Encrypt SSL provisioning.
+A modular, self-hosted CI/CD deployment toolkit for multi-service Docker Compose stacks—supporting remote VPS/EC2 deployments (SSH streaming, PM2 supervision, Nginx + Let's Encrypt SSL) as well as 100% self-hosted local Docker deployments with local HTTPS (`Caddy` + `mkcert`) and optional SSH reverse tunneling.
 
 Repository: [https://github.com/shivanshu41/cicd.git](https://github.com/shivanshu41/cicd.git)
 
@@ -8,275 +8,271 @@ Repository: [https://github.com/shivanshu41/cicd.git](https://github.com/shivans
 
 ## Architecture Overview
 
-```
+```text
 scripts/
 ├── samples/                             # Ready-to-use template configs & samples
-│   ├── .env.cicd                        # Master pipeline environment template
-│   ├── cicd.services.json               # Microservice port & routing definition
+│   ├── .env.cicd                        # Starter .env.cicd configuration
+│   ├── .env.cicd.example                # Full documented .env.cicd reference
+│   ├── cicd.services.json               # Service discovery & routing template
+│   ├── cicd.services.annotated.jsonc    # Annotated service config reference
 │   ├── docker-compose.sample.yml        # Parameterized Docker Compose template
-│   ├── package.sample.json              # NPM scripts and devDependencies snippet
-│   └── README.md                        # Quickstart integration guide
+│   ├── env.docker.sample                # Docker container env template
+│   ├── package.sample.json              # NPM scripts & devDependencies snippet
+│   └── README.md                        # Samples quickstart
 ├── run-cicd.js                          # Master pipeline orchestrator
-├── upload-to-server.js                  # High-speed SSH streaming & tar extraction
-├── start-server-pm2.js                  # Remote Docker Compose stack & PM2 supervision
-├── setup-ssl-domain.js                  # Automated dynamic Nginx reverse proxy & Certbot SSL
+├── upload-to-server.js                  # SSH/SFTP streaming & incremental sync
+├── start-server-pm2.js                  # Remote Docker Compose & PM2 supervision
+├── setup-ssl-domain.js                  # Remote Nginx reverse proxy & Certbot SSL
 ├── setup-local-ssl.js                   # Local Caddy + mkcert HTTPS reverse proxy
 ├── local-tunnel.js                      # Self-hosted SSH reverse tunnel + Nginx/SSL
-├── check-status.js                      # Remote service health checker
-├── clean-remote-disk.js                 # Disk maintenance & Docker cache cleanup
 ├── validate-env.js                      # Environment file integrity validator
-└── ... (diagnostics & test utilities)
+├── harden-ec2-host.sh                   # EC2 Docker/Seccomp/AppArmor/iptables hardening
+└── ... (SSH diagnostics & test utilities)
 ```
 
 ---
 
-## How to Enable Dunlin CI/CD in Any Main Repository
+## Quick Start (Integrating into a Project)
 
-Follow this step-by-step setup to integrate this CI/CD automation into your own project:
+### 1. Add the Submodule
 
-### Step 1: Add the CI/CD Submodule
-From the root of your main project repository, add this repository as a Git submodule:
+From the root of your main repository:
+
 ```bash
 git submodule add -b main https://github.com/shivanshu41/cicd.git scripts
 ```
 
-If someone clones your repository later, they can fetch all submodule scripts using:
+For teammates cloning the repository:
+
 ```bash
 git clone --recurse-submodules <YOUR_REPO_URL>
-# Or inside an existing clone:
+# Or in an existing clone:
 git submodule update --init --recursive
 ```
 
----
+### 2. Install `ssh2` & Add NPM Scripts
 
-### Step 2: Install Prerequisites & Configure `package.json`
-The deployment scripts run locally on Node.js (v18+) and require `ssh2` for SSH/SFTP streaming and remote process management.
+The scripts run on Node.js (v18+) and use `ssh2` for SSH/SFTP uploads, remote management, and self-hosted reverse tunneling.
 
-1. **Install `ssh2` as a dev dependency:**
-   ```bash
-   npm install --save-dev ssh2
-   ```
-
-2. **Add CI/CD runner scripts to your host `package.json`:**
-   ```json
-   "scripts": {
-     "cicd": "node scripts/run-cicd.js",
-     "cicd:domain": "node scripts/run-cicd.js --mode=domain",
-     "cicd:free": "node scripts/run-cicd.js --mode=free",
-     "cicd:local": "node scripts/run-cicd.js --mode=local",
-     "cicd:local:tunnel": "node scripts/run-cicd.js --mode=local --tunnel",
-     "cicd:tunnel": "node scripts/local-tunnel.js",
-     "cicd:sync": "node scripts/run-cicd.js --sync-only",
-     "cicd:dry": "node scripts/run-cicd.js --dry-run",
-     "submodule:init": "git submodule update --init --recursive",
-     "submodule:update": "git submodule update --remote --merge"
-   }
-   ```
-
----
-
-### Step 3: Configure the CI/CD Environment (`.env.cicd` & `cicd.services.json`)
-
-Copy the ready-to-use sample configuration files from `scripts/samples/` into your main project root:
 ```bash
-# Copy master environment configuration
-cp scripts/samples/.env.cicd .env.cicd
+npm install --save-dev ssh2
+```
 
-# Copy microservice discovery definition
+Add these scripts to your root `package.json`:
+
+```json
+{
+  "scripts": {
+    "cicd": "node scripts/run-cicd.js",
+    "cicd:domain": "node scripts/run-cicd.js --mode=domain",
+    "cicd:free": "node scripts/run-cicd.js --mode=free",
+    "cicd:local": "node scripts/run-cicd.js --mode=local",
+    "cicd:local:tunnel": "node scripts/run-cicd.js --mode=local --tunnel",
+    "cicd:tunnel": "node scripts/local-tunnel.js",
+    "cicd:sync": "node scripts/run-cicd.js --sync-only",
+    "cicd:dry": "node scripts/run-cicd.js --dry-run",
+    "submodule:init": "git submodule update --init --recursive",
+    "submodule:update": "git submodule update --remote --merge"
+  }
+}
+```
+
+### 3. Configure `.env.cicd` & `cicd.services.json`
+
+Copy the templates into your project root:
+
+```bash
+cp scripts/samples/.env.cicd .env.cicd
 cp scripts/samples/cicd.services.json cicd.services.json
 ```
 
 > [!IMPORTANT]
-> Always add `.env.cicd` to your `.gitignore` to prevent sensitive private keys or server credentials from being committed to Git. Keep `.env.cicd.example` committed as a reference for your team.
+> Add `.env.cicd` and `.cicd-local/` to your root `.gitignore` so private keys, server IPs, and generated local certs are never committed.
+
+#### `cicd.services.json`
+
+Define your exposed services, ports, and subdomains:
+
+```json
+[
+  {
+    "service": "web",
+    "name": "Feedback Dashboard & API",
+    "port": 3000,
+    "subdomain": "feedback",
+    "isApex": true,
+    "clientMaxBodySize": "60M",
+    "enabled": true
+  },
+  {
+    "service": "agent-backend",
+    "name": "Agent Sandbox Service",
+    "port": 4000,
+    "subdomain": "agent",
+    "isApex": false,
+    "enabled": true
+  },
+  {
+    "service": "widget-test",
+    "name": "Widget Test Playground",
+    "port": 5173,
+    "subdomain": "widget",
+    "isApex": false,
+    "enabled": true
+  }
+]
+```
+
+If `SERVICES_FILE` is omitted, `run-cicd.js` falls back to inline `SERVICES` (e.g. `web:3000@feedback, agent:4000@agent`) or auto-discovers exposed ports from `docker-compose.yml`.
+
+---
+
+## Domain & Deployment Modes (`DOMAIN_MODE`)
+
+`run-cicd.js` supports three modes via `DOMAIN_MODE` in `.env.cicd` or CLI flags:
+
+| Mode | CLI Flag | Target | SSL Provider | Best For |
+| :--- | :--- | :--- | :--- | :--- |
+| **`domain`** | `--mode=domain` | Remote VPS/EC2 | Let's Encrypt (Certbot + Nginx) | Production (`https://dunlin.io`, `https://agent.dunlin.io`) |
+| **`free`** | `--mode=free` | Remote VPS/EC2 | Let's Encrypt via `sslip.io` | Zero-DNS staging/QA (`https://feedback-<IP>.sslip.io`) |
+| **`local`** | `--mode=local` | Local Docker | Caddy + `mkcert` (or internal CA) + optional SSH tunnel | Local development & self-hosted previews |
+
+---
+
+## Local Mode (`DOMAIN_MODE=local`)
+
+`DOMAIN_MODE=local` (`npm run cicd:local`) deploys directly to Docker on your local machine—skipping SSH file upload and PM2—and provisions local HTTPS.
+
+### Option A: Local-Only HTTPS (`https://localhost`, `https://<subdomain>.localhost`)
+
+`setup-local-ssl.js` generates `.cicd-local/Caddyfile` and `.cicd-local/docker-compose.local-ssl.yml` and runs a Caddy reverse proxy container (`dunlin-local-ssl`).
+
+- **Recommended — Trusted Local Certs with `mkcert` (Windows / macOS / Linux):**
+  - Install `mkcert` once on your dev machine:
+    - **Windows:** `winget install FiloSottile.mkcert`
+    - **macOS:** `brew install mkcert`
+    - **Linux:** install `mkcert` via your package manager
+  - On the next `npm run cicd:local`, `setup-local-ssl.js` automatically detects `mkcert`, runs `mkcert -install`, and generates a trusted SAN certificate in `.cicd-local/certs/`.
+- **Fallback — Caddy Internal CA (when `mkcert` is not installed):**
+  - Caddy uses `tls internal`, which works immediately over HTTPS but shows a self-signed browser warning until you trust Caddy's root CA on your machine:
+    ```powershell
+    # Windows (PowerShell)
+    docker cp dunlin-local-ssl:/data/caddy/pki/authorities/local/root.crt .cicd-local/caddy-root.crt
+    certutil -user -addstore Root .cicd-local\caddy-root.crt
+    ```
+- **Port Conflicts (`80` / `443`):**
+  - If host port `80` is already allocated (e.g., Windows `HTTP.sys` or Traefik), `setup-local-ssl.js` automatically skips binding `:80` and binds HTTPS only.
+  - If port `443` is also occupied, set `LOCAL_HTTPS_PORT=8443` in `.env.cicd` (or pass `--local-https-port=8443`) and access your services at `https://localhost:8443`, `https://agent.localhost:8443`, etc.
+
+### Option B: Self-Hosted Public HTTPS Tunnel (`--tunnel` / `LOCAL_TUNNEL=true`)
+
+Browsers on **arbitrary Windows, Mac, Linux, or mobile devices** only trust certificates signed by a public CA (such as Let's Encrypt) out of the box—public CAs cannot issue certificates for `localhost`.
+
+If you want a **100% self-hosted public HTTPS URL** that every device trusts with zero client CA setup (and no Cloudflare/ngrok dependency):
+
+```bash
+npm run cicd:local:tunnel
+```
+
+Or in `.env.cicd`:
 
 ```ini
-# ==============================================================================
-# DUNLIN CI/CD ENVIRONMENT CONFIGURATION (.env.cicd)
-# ==============================================================================
+DOMAIN_MODE=local
+LOCAL_TUNNEL=true
+LOCAL_TUNNEL_DOMAIN_MODE=free   # 'free' (sslip.io) or 'domain' (TARGET_DOMAIN)
+LOCAL_TUNNEL_PORT_OFFSET=0      # Set e.g. 10000 if SSH_HOST already uses ports 3000/4000/5173
+```
 
-# ------------------------------------------------------------------------------
-# 1. ENVIRONMENT SELECTION
-# ------------------------------------------------------------------------------
-# 'dev'  -> Uses docker-compose.yml with development env files (hot-reload)
-# 'prod' -> Uses docker-compose.prod.yml with production docker env files
+How it works:
+1. `run-cicd.js` syncs `.env` with the public tunnel URLs (`https://<subdomain>-<SSH_HOST>.sslip.io` or `https://<subdomain>.<TARGET_DOMAIN>`) and builds/starts your local Docker Compose stack.
+2. `local-tunnel.js` connects to `SSH_HOST` via `ssh2`, opens reverse port forwards (`127.0.0.1:<remotePort>` -> local `127.0.0.1:<localPort>`), and runs `setup-ssl-domain.js` on `SSH_HOST` to provision Nginx + Let's Encrypt SSL.
+3. Traffic flows: `Browser -> SSH_HOST (Nginx + Let's Encrypt) -> SSH Reverse Tunnel -> Local Docker`.
+
+You can also run the tunnel standalone anytime:
+
+```bash
+npm run cicd:tunnel
+```
+
+---
+
+## Remote Server Requirements (`domain` / `free` / `--tunnel`)
+
+1. **OS:** Ubuntu 20.04+ or Debian 11+
+2. **Firewall / Security Group Ports:**
+   - `22` (SSH)
+   - `80` (HTTP — Nginx & Let's Encrypt HTTP-01 challenge)
+   - `443` (HTTPS)
+3. **Permissions:** `SSH_USER` must have `sudo` privileges.
+4. **SSH Key:** Place your `.pem` / private key in the project root or set `SSH_KEY_PATH` in `.env.cicd` (`chmod 400 your-key.pem` on Unix).
+
+---
+
+## Configuration Reference (`.env.cicd`)
+
+```ini
+# Environment ('dev' -> docker-compose.yml | 'prod' -> docker-compose.prod.yml)
 DEPLOY_ENV=dev
 NODE_ENV=development
 
-# ------------------------------------------------------------------------------
-# 2. DOMAIN & ROUTING MODE
-# ------------------------------------------------------------------------------
-# 'domain' -> Uses TARGET_DOMAIN (e.g. saasphc.dunlin.io & apiphc.dunlin.io)
-# 'free'   -> Uses sslip.io wildcard DNS (e.g. saasphc-<IP>.sslip.io)
-# 'local'  -> Local Docker Compose + Caddy/mkcert HTTPS (+ optional SSH tunnel)
-DOMAIN_MODE=domain
+# Domain Mode ('domain' | 'free' | 'local')
+DOMAIN_MODE=free
 TARGET_DOMAIN=dunlin.io
 SSL_EMAIL=admin@dunlin.io
+
+# Local Mode Options (when DOMAIN_MODE=local)
 LOCAL_DOMAIN=localhost
+LOCAL_HTTP_PORT=80
+LOCAL_HTTPS_PORT=443
 LOCAL_TUNNEL=false
 LOCAL_TUNNEL_DOMAIN_MODE=free
 LOCAL_TUNNEL_PORT_OFFSET=0
 
-# ------------------------------------------------------------------------------
-# 3. TARGET SERVER & SSH CONNECTION
-# ------------------------------------------------------------------------------
+# Target Server SSH (required for 'domain', 'free', or 'local' with LOCAL_TUNNEL=true)
 SSH_HOST=3.86.15.220
 SSH_PORT=22
 SSH_USER=ubuntu
 SSH_KEY_PATH=phc-saas-dev.pem
 SSH_PASS=
-REMOTE_DIR=/home/ubuntu/my_project
-SSH_KEEP_ALIVE=7200000 # Keep-alive interval in ms (2 hours); supports '2h', '120m', '7200s'
+REMOTE_DIR=/home/ubuntu/faster-fixes
+SSH_KEEP_ALIVE=7200000
 
-# ------------------------------------------------------------------------------
-# 4. MICROSERVICES & PORT ROUTING CONFIGURATION (ADVANCED DISCOVERY)
-# ------------------------------------------------------------------------------
-# Dunlin CI/CD discovers microservices without memorizing verbose naming conventions:
-#
-# Primary Method: Dedicated JSON Config (cicd.services.json)
-#   Define your services cleanly with self-explanatory fields: service, port, subdomain
-#   Example cicd.services.json in repo root:
-#   [
-#     { "service": "web", "port": 3000, "subdomain": "saasphc", "isApex": true },
-#     { "service": "api", "port": 5000, "subdomain": "apiphc", "path": "/api" },
-#     { "service": "billing", "port": 8080, "subdomain": "billing" }
-#   ]
+# Service Discovery
 SERVICES_FILE=cicd.services.json
 
-# Secondary Method: Zero-Config Auto-Discovery from docker-compose.yml
-#   If SERVICES_FILE is not provided, the pipeline automatically parses
-#   docker-compose.yml, extracting all active services and exposed host ports!
-
-# Optional Shorthand Override (CLI or inline env):
-# SERVICES=web:3000@saasphc, api:5000@apiphc, billing:8080@billing
-
-# ------------------------------------------------------------------------------
-# 5. PIPELINE EXECUTION OPTIONS
-# ------------------------------------------------------------------------------
-CLEAN_DEPLOY=true     # Wipe remote destination directory before extracting new archive
-DOCKER_BUILD=true     # Rebuild Docker images on deploy (--build)
-QUICK_SYNC=false      # Incremental diff upload of modified files only
-SETUP_SSL=true        # Automatically configure Nginx reverse proxy & Certbot SSL certificates
-VERBOSE=false         # Show verbose execution traces
+# Pipeline Flags
+CLEAN_DEPLOY=true
+DOCKER_BUILD=true
+QUICK_SYNC=false
+SETUP_SSL=true
+VERBOSE=false
 ```
 
 ---
 
-### Step 4: Target Server Requirements & Firewall Rules
-
-Before running deployments, verify your remote server (EC2 instance, VPS, etc.) meets these prerequisites:
-
-1. **Operating System:** Ubuntu 20.04+ or Debian 11+
-2. **Inbound Firewall / Security Group Ports:**
-   - **Port `22` (SSH):** Required for deployment connection.
-   - **Port `80` (HTTP):** Required for Nginx reverse proxy and Let's Encrypt domain verification.
-   - **Port `443` (HTTPS):** Required for secure SSL/TLS traffic.
-3. **User Permissions:**
-   - The SSH user (e.g., `ubuntu` or `root`) must have `sudo` privileges.
-4. **SSH Key:**
-   - Save your private key file (e.g., `phc-saas-dev.pem`) in the project root or provide its absolute path in `SSH_KEY_PATH`.
-   - On Linux/macOS, ensure proper key permissions: `chmod 400 phc-saas-dev.pem`.
-
----
-
-### Step 5: Docker Compose File Alignment
-
-In your main repository's `docker-compose.yml` and `docker-compose.prod.yml`:
-
-1. **Parameterize host ports:** Use environment variable defaults so `.env.cicd` can adjust ports dynamically:
-   ```yaml
-   services:
-     web:
-       ports:
-         - "${WEB_PORT:-3000}:3000"
-     api:
-       ports:
-         - "${API_PORT:-5000}:5000"
-     admin:
-       ports:
-         - "${ADMIN_PORT:-3001}:3001"
-     editor:
-       ports:
-         - "${EDITOR_PORT:-3002}:3002"
-   ```
-
-2. **Use `env_file:` directives:** Ingest environment variables dynamically via `env_file:` (e.g. `.env` or `env.docker`) instead of hardcoding service URLs in `environment:`.
-
----
-
-### Step 6: Running Deployments
-
-Once configured, run your CI/CD pipeline using the npm scripts:
-
-| Command | Description |
-| :--- | :--- |
-| `npm run cicd` | Executes full pipeline using settings defined in `.env.cicd`. |
-| `npm run cicd:dry` | **Dry Run:** Validates configuration and displays calculated URLs and port routing without touching files or connecting to the server. |
-| `npm run cicd:sync` | **Local Sync:** Updates local environment files to match domain mode without deploying. |
-| `npm run cicd:domain` | Forces custom domain mode (`TARGET_DOMAIN`, e.g. `dunlin.io`). |
-| `npm run cicd:free` | Forces free wildcard DNS mode (`<SUBDOMAIN>-<IP>.sslip.io`). |
-| `npm run cicd:local` | Deploys to local Docker Compose with local HTTPS (`Caddy` + `mkcert`). |
-| `npm run cicd:local:tunnel` | Deploys locally and opens a self-hosted public HTTPS tunnel via `SSH_HOST`. |
-| `npm run cicd:tunnel` | Starts the standalone self-hosted SSH reverse tunnel to `SSH_HOST`. |
-| `npm run submodule:init` | Clones and checks out all submodule scripts if missing. |
-| `npm run submodule:update` | Pulls the newest updates from `https://github.com/shivanshu41/cicd.git`. |
-
-You can also pass ad-hoc CLI overrides:
-```bash
-npm run cicd -- --host=54.210.12.34 --mode=free --clean
-```
-
----
-
-## How It Works Under the Hood
-
-The orchestrator executes in four synchronized phases:
+## Pipeline Execution Flow
 
 ```mermaid
-graph TD
-    A[Read .env.cicd] --> B[Phase 1: Environment Sync]
-    B --> C[Phase 2: Streaming Upload]
-    C --> D[Phase 3: Docker & PM2 Manager]
-    D --> E[Phase 4: Dynamic Nginx & SSL]
-    E --> F[Active HTTPS Services]
+flowchart TD
+    A["Read .env.cicd & CLI flags"] --> B["Step 1: Sync .env & CORS origins"]
+    B --> C{"DOMAIN_MODE"}
+    C -- "domain / free" --> D["Step 2: Stream upload via SSH (upload-to-server.js)"]
+    D --> E["Step 3: Remote Docker Compose + PM2 (start-server-pm2.js)"]
+    E --> F["Step 4: Nginx + Let's Encrypt SSL (setup-ssl-domain.js)"]
+    C -- "local" --> G["Step 3: Local docker compose up -d"]
+    G --> H["Step 4: Local Caddy + mkcert SSL (setup-local-ssl.js)"]
+    H --> I{"LOCAL_TUNNEL=true?"}
+    I -- "Yes" --> J["Step 5: Self-hosted SSH reverse tunnel (local-tunnel.js)"]
+    I -- "No" --> K["Done (https://localhost)"]
 ```
 
-1. **Phase 1: Environment Synchronization (`run-cicd.js`)**
-   - Calculates public HTTPS URLs and Express CORS `ALLOWED_ORIGINS` for all enabled microservices.
-   - Synchronizes root and microservice `.env` files and Docker env files while keeping production files clean.
-2. **Phase 2: High-Speed Upload (`upload-to-server.js`)**
-   - Packages the project and streams directly into remote `tar` over an SSH connection (~7.5 MB/s).
-   - Automatically excludes `node_modules`, `.git`, `.next`, cache, and temporary files.
-3. **Phase 3: Docker Compose & PM2 Supervisor (`start-server-pm2.js`)**
-   - Validates remote Docker daemon and installs PM2 globally if missing.
-   - Launches `docker compose` with `--build` and registers the stack inside PM2.
-   - Injects dynamic service ports (`WEB_PORT`, `API_PORT`, etc.) into PM2's environment.
-   - Enables server auto-restart on system reboot via `pm2 startup` and `pm2 save`.
-4. **Phase 4: Dynamic Nginx & SSL Provisioning (`setup-ssl-domain.js`)**
-   - Generates Nginx reverse proxy `server` blocks mapping each public domain to its designated local port (`http://127.0.0.1:<PORT>`).
-   - Automatically executes Certbot to register and renew Let's Encrypt TLS/SSL certificates for all enabled domains.
+### Common CLI Overrides
 
----
-
-## Local Mode (`DOMAIN_MODE=local`) & Cross-Platform SSL Trust
-
-`DOMAIN_MODE=local` (`npm run cicd:local`) skips SSH upload/PM2, runs `docker compose up -d` locally, and starts a Caddy reverse proxy (`dunlin-local-ssl`) in `.cicd-local/`:
-
-### 1. Local-Only HTTPS (`https://localhost`, `https://<subdomain>.localhost`)
-- **With `mkcert` (recommended for Windows/macOS/Linux dev machines):**
-  - Install once: `winget install FiloSottile.mkcert` (Windows) or `brew install mkcert` (macOS).
-  - `setup-local-ssl.js` automatically runs `mkcert -install` and generates trusted SAN certs in `.cicd-local/certs/`.
-- **Without `mkcert` (Caddy internal CA fallback):**
-  - Caddy uses `tls internal`. To remove the browser warning on Windows, trust Caddy's root CA once:
-    ```powershell
-    docker cp dunlin-local-ssl:/data/caddy/pki/authorities/local/root.crt .cicd-local/caddy-root.crt
-    certutil -user -addstore Root .cicd-local\caddy-root.crt
-    ```
-- **Port Conflicts (`80` / `443`):**
-  - If host port `80` is already in use, `setup-local-ssl.js` automatically binds HTTPS only.
-  - Override ports via `LOCAL_HTTP_PORT` / `LOCAL_HTTPS_PORT` in `.env.cicd` (e.g. `LOCAL_HTTPS_PORT=8443`).
-
-### 2. Universal Browser Trust Across Any PC (`--tunnel` / `LOCAL_TUNNEL=true`)
-Browsers on arbitrary Windows, Mac, Linux, or mobile devices only trust certificates signed by a public CA (like Let's Encrypt) out of the box—which cannot be issued for `localhost`.
-- Run `npm run cicd:local:tunnel` (or set `LOCAL_TUNNEL=true` in `.env.cicd`) to expose your local Docker stack through your own `SSH_HOST` using SSH reverse port forwarding (`local-tunnel.js`) + Let's Encrypt (`setup-ssl-domain.js`).
-- Produces publicly trusted `https://<subdomain>-<IP>.sslip.io` (or `TARGET_DOMAIN`) URLs with zero third-party tunnel providers and zero CA setup on client devices.
-- If `SSH_HOST` already uses ports `3000`/`4000`/etc., set `LOCAL_TUNNEL_PORT_OFFSET=10000` in `.env.cicd`.
+```bash
+npm run cicd:dry                                          # Preview resolved URLs & ports
+npm run cicd:sync                                         # Sync .env files only
+npm run cicd -- --mode=local --no-build                   # Local deploy without rebuilding images
+npm run cicd -- --mode=local --local-https-port=8443      # Local HTTPS on custom port
+npm run cicd -- --mode=local --tunnel                     # Local Docker + self-hosted SSH tunnel
+npm run cicd -- --host=54.210.12.34 --mode=free --clean   # Remote deploy to free sslip.io
+```
