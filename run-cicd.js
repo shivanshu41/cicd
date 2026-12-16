@@ -865,6 +865,10 @@ async function main() {
         `--local-domain=${localDomain}`,
         `--services=${enabledServices.map(s => s.key).join(',')}`
       ];
+      const localHttpPort = getConf('local-http-port', 'LOCAL_HTTP_PORT', null);
+      const localHttpsPort = getConf('local-https-port', 'LOCAL_HTTPS_PORT', null);
+      if (localHttpPort) localSslArgs.push(`--http-port=${localHttpPort}`);
+      if (localHttpsPort) localSslArgs.push(`--https-port=${localHttpsPort}`);
       enabledServices.forEach(s => {
         localSslArgs.push(`--${s.key}-port=${s.port}`);
         localSslArgs.push(`--${s.key}-sub=${s.subdomain}`);

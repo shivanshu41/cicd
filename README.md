@@ -20,6 +20,8 @@ scripts/
 ├── upload-to-server.js                  # High-speed SSH streaming & tar extraction
 ├── start-server-pm2.js                  # Remote Docker Compose stack & PM2 supervision
 ├── setup-ssl-domain.js                  # Automated dynamic Nginx reverse proxy & Certbot SSL
+├── setup-local-ssl.js                   # Local Caddy + mkcert HTTPS reverse proxy
+├── local-tunnel.js                      # Self-hosted SSH reverse tunnel + Nginx/SSL
 ├── check-status.js                      # Remote service health checker
 ├── clean-remote-disk.js                 # Disk maintenance & Docker cache cleanup
 ├── validate-env.js                      # Environment file integrity validator
@@ -61,6 +63,9 @@ The deployment scripts run locally on Node.js (v18+) and require `ssh2` for SSH/
      "cicd": "node scripts/run-cicd.js",
      "cicd:domain": "node scripts/run-cicd.js --mode=domain",
      "cicd:free": "node scripts/run-cicd.js --mode=free",
+     "cicd:local": "node scripts/run-cicd.js --mode=local",
+     "cicd:local:tunnel": "node scripts/run-cicd.js --mode=local --tunnel",
+     "cicd:tunnel": "node scripts/local-tunnel.js",
      "cicd:sync": "node scripts/run-cicd.js --sync-only",
      "cicd:dry": "node scripts/run-cicd.js --dry-run",
      "submodule:init": "git submodule update --init --recursive",
@@ -102,9 +107,14 @@ NODE_ENV=development
 # ------------------------------------------------------------------------------
 # 'domain' -> Uses TARGET_DOMAIN (e.g. saasphc.dunlin.io & apiphc.dunlin.io)
 # 'free'   -> Uses sslip.io wildcard DNS (e.g. saasphc-<IP>.sslip.io)
+# 'local'  -> Local Docker Compose + Caddy/mkcert HTTPS (+ optional SSH tunnel)
 DOMAIN_MODE=domain
 TARGET_DOMAIN=dunlin.io
 SSL_EMAIL=admin@dunlin.io
+LOCAL_DOMAIN=localhost
+LOCAL_TUNNEL=false
+LOCAL_TUNNEL_DOMAIN_MODE=free
+LOCAL_TUNNEL_PORT_OFFSET=0
 
 # ------------------------------------------------------------------------------
 # 3. TARGET SERVER & SSH CONNECTION
@@ -204,6 +214,9 @@ Once configured, run your CI/CD pipeline using the npm scripts:
 | `npm run cicd:sync` | **Local Sync:** Updates local environment files to match domain mode without deploying. |
 | `npm run cicd:domain` | Forces custom domain mode (`TARGET_DOMAIN`, e.g. `dunlin.io`). |
 | `npm run cicd:free` | Forces free wildcard DNS mode (`<SUBDOMAIN>-<IP>.sslip.io`). |
+| `npm run cicd:local` | Deploys to local Docker Compose with local HTTPS (`Caddy` + `mkcert`). |
+| `npm run cicd:local:tunnel` | Deploys locally and opens a self-hosted public HTTPS tunnel via `SSH_HOST`. |
+| `npm run cicd:tunnel` | Starts the standalone self-hosted SSH reverse tunnel to `SSH_HOST`. |
 | `npm run submodule:init` | Clones and checks out all submodule scripts if missing. |
 | `npm run submodule:update` | Pulls the newest updates from `https://github.com/shivanshu41/cicd.git`. |
 
@@ -241,3 +254,29 @@ graph TD
 4. **Phase 4: Dynamic Nginx & SSL Provisioning (`setup-ssl-domain.js`)**
    - Generates Nginx reverse proxy `server` blocks mapping each public domain to its designated local port (`http://127.0.0.1:<PORT>`).
    - Automatically executes Certbot to register and renew Let's Encrypt TLS/SSL certificates for all enabled domains.
+
+---
+
+## Local Mode (`DOMAIN_MODE=local`) & Cross-Platform SSL Trust
+
+`DOMAIN_MODE=local` (`npm run cicd:local`) skips SSH upload/PM2, runs `docker compose up -d` locally, and starts a Caddy reverse proxy (`dunlin-local-ssl`) in `.cicd-local/`:
+
+### 1. Local-Only HTTPS (`https://localhost`, `https://<subdomain>.localhost`)
+- **With `mkcert` (recommended for Windows/macOS/Linux dev machines):**
+  - Install once: `winget install FiloSottile.mkcert` (Windows) or `brew install mkcert` (macOS).
+  - `setup-local-ssl.js` automatically runs `mkcert -install` and generates trusted SAN certs in `.cicd-local/certs/`.
+- **Without `mkcert` (Caddy internal CA fallback):**
+  - Caddy uses `tls internal`. To remove the browser warning on Windows, trust Caddy's root CA once:
+    ```powershell
+    docker cp dunlin-local-ssl:/data/caddy/pki/authorities/local/root.crt .cicd-local/caddy-root.crt
+    certutil -user -addstore Root .cicd-local\caddy-root.crt
+    ```
+- **Port Conflicts (`80` / `443`):**
+  - If host port `80` is already in use, `setup-local-ssl.js` automatically binds HTTPS only.
+  - Override ports via `LOCAL_HTTP_PORT` / `LOCAL_HTTPS_PORT` in `.env.cicd` (e.g. `LOCAL_HTTPS_PORT=8443`).
+
+### 2. Universal Browser Trust Across Any PC (`--tunnel` / `LOCAL_TUNNEL=true`)
+Browsers on arbitrary Windows, Mac, Linux, or mobile devices only trust certificates signed by a public CA (like Let's Encrypt) out of the box—which cannot be issued for `localhost`.
+- Run `npm run cicd:local:tunnel` (or set `LOCAL_TUNNEL=true` in `.env.cicd`) to expose your local Docker stack through your own `SSH_HOST` using SSH reverse port forwarding (`local-tunnel.js`) + Let's Encrypt (`setup-ssl-domain.js`).
+- Produces publicly trusted `https://<subdomain>-<IP>.sslip.io` (or `TARGET_DOMAIN`) URLs with zero third-party tunnel providers and zero CA setup on client devices.
+- If `SSH_HOST` already uses ports `3000`/`4000`/etc., set `LOCAL_TUNNEL_PORT_OFFSET=10000` in `.env.cicd`.
