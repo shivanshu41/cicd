@@ -4,12 +4,14 @@
  * ============================================================================
  * 
  * Description:
- * Connects to the target Debian server over SSH and automatically configures:
- * 1. Ensures PM2 is installed globally (`npm install -g pm2`)
- * 2. Builds and starts the Docker Compose app stack (`frontend api admin editor`)
- * 3. Registers Docker Compose services inside PM2 (`phc-commerce-docker`)
- * 4. Enables system reboot auto-start (`pm2 startup` & `pm2 save`)
- * 5. Displays real-time process & container health status
+ * Connects to the target Debian/Ubuntu server over SSH and automatically configures:
+ * 1. Checks & installs essential server utilities (curl, ca-certificates, gnupg, tar, gzip)
+ * 2. Checks & installs Docker and Docker Compose plugin (`docker-compose-plugin`)
+ * 3. Checks & installs Node.js (v20 LTS) & npm via NodeSource if missing
+ * 4. Checks & installs PM2 process supervisor globally (`npm install -g pm2`)
+ * 5. Builds and starts the Docker Compose app stack (`frontend api admin editor`)
+ * 6. Configures PM2 reboot auto-start (`pm2 startup` & `pm2 save`)
+ * 7. Displays real-time process & container health status
  * 
  * Usage Examples:
  *   npm run server -- --host=<SERVER_IP> --user=<USER> --key="/path/to/key.pem"
@@ -319,42 +321,129 @@ async function startPm2DockerService() {
 
       log('DOCKER', `Using compose configuration: ${composeFileName}`, colors.green);
 
+      // 1. Essential System Requirements (curl, ca-certificates, gnupg, tar, gzip)
+      log('PREREQ', 'Checking essential server system requirements (curl, ca-certificates, gnupg, tar, gzip)...', colors.yellow);
+      const prereqCheck = await execRemote(conn, `
+        MISSING=""
+        for cmd in curl tar gzip; do
+          if ! command -v $cmd >/dev/null 2>&1; then
+            MISSING="$MISSING $cmd"
+          fi
+        done
+        echo "$MISSING"
+      `);
+
+      const missingPrereqs = (prereqCheck.stdout || String(prereqCheck || '')).trim();
+      if (missingPrereqs.length > 0) {
+        log('PREREQ', `Missing server utilities (${missingPrereqs}). Installing base packages...`, colors.magenta);
+        await execRemote(conn, `
+          sudo apt-get update -y &&
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y curl wget git ca-certificates gnupg tar gzip
+        `);
+        log('PREREQ', 'Essential server base utilities installed successfully.', colors.green);
+      } else {
+        log('PREREQ', 'Essential server base utilities are present.', colors.green);
+      }
+
+      // 2. Docker & Docker Compose
       log('DOCKER', 'Checking Docker & Docker Compose installation on server...', colors.yellow);
       const dockerCheck = await execRemote(conn, 'which docker || true');
       if (!dockerCheck.stdout.includes('docker')) {
         log('DOCKER', 'Docker not found. Installing Docker and Docker Compose plugin...', colors.magenta);
         await execRemote(conn, `
           sudo apt-get update -y &&
-          sudo apt-get install -y ca-certificates curl gnupg &&
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl gnupg &&
           sudo install -m 0755 -d /etc/apt/keyrings &&
+          OS_ID=\$(. /etc/os-release && echo "$ID") &&
+          VERSION_CODENAME=\$(. /etc/os-release && echo "$VERSION_CODENAME") &&
+          if [ "$OS_ID" = "debian" ]; then
+            DOCKER_URL="https://download.docker.com/linux/debian"
+          else
+            DOCKER_URL="https://download.docker.com/linux/ubuntu"
+          fi &&
           if [ ! -f /etc/apt/keyrings/docker.asc ]; then
-            sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+            sudo curl -fsSL $DOCKER_URL/gpg -o /etc/apt/keyrings/docker.asc
             sudo chmod a+r /etc/apt/keyrings/docker.asc
           fi &&
-          echo "deb [arch=\$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu \$(. /etc/os-release && echo "$VERSION_CODENAME") stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null &&
+          echo "deb [arch=\$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] \$DOCKER_URL \$VERSION_CODENAME stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null &&
           sudo apt-get update -y &&
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin &&
           sudo usermod -aG docker ${CONFIG.username} &&
           sudo systemctl enable --now docker
         `);
-        log('DOCKER', 'Docker installed successfully.', colors.green);
+        log('DOCKER', 'Docker and Compose plugin installed successfully.', colors.green);
       } else {
+        const composeCheck = await execRemote(conn, 'docker compose version 2>/dev/null || docker-compose --version 2>/dev/null || true');
+        if (!composeCheck.stdout.toLowerCase().includes('version')) {
+          log('DOCKER', 'Docker is installed but Compose plugin is missing. Installing docker-compose-plugin...', colors.magenta);
+          await execRemote(conn, `
+            sudo apt-get update -y &&
+            (sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker-compose-plugin 2>/dev/null ||
+             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker-compose 2>/dev/null || true)
+          `);
+        }
         await execRemote(conn, 'sudo systemctl is-active --quiet docker || sudo systemctl start docker');
         await execRemote(conn, `sudo usermod -aG docker ${CONFIG.username} 2>/dev/null || true`);
         log('DOCKER', 'Docker & Docker Compose are installed and running.', colors.green);
       }
 
-      const pathEnv = `export NVM_DIR="$HOME/.nvm"; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"; export PATH=$PATH:$NVM_DIR/versions/node/$(ls $NVM_DIR/versions/node 2>/dev/null | tail -n 1)/bin:/usr/local/bin:/usr/bin`;
+      const pathEnv = `export NVM_DIR="$HOME/.nvm"; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"; export PATH=$PATH:$HOME/.nvm/versions/node/$(ls $HOME/.nvm/versions/node 2>/dev/null | tail -n 1)/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`;
 
-      log('PM2', 'Checking PM2 installation on server...', colors.yellow);
-      const pm2Check = await execRemote(conn, `${pathEnv}; which pm2 || true`);
-      
-      if (!pm2Check.stdout.includes('pm2')) {
-        log('PM2', 'Installing PM2 globally via npm...', colors.magenta);
-        await execRemote(conn, `${pathEnv}; npm install -g pm2`);
+      // 3. Node.js & npm (Required for PM2 process supervisor)
+      log('NODE', 'Checking Node.js & npm installation on server...', colors.yellow);
+      const nodeCheck = await execRemote(conn, `${pathEnv}; (which node && which npm && node -v) || true`);
+      const hasNode = nodeCheck.stdout.includes('node') && (nodeCheck.stdout.includes('v') || nodeCheck.stdout.includes('/node'));
+
+      if (!hasNode) {
+        log('NODE', 'Node.js / npm not found on server. Installing Node.js (v20 LTS) & npm...', colors.magenta);
+        await execRemote(conn, `
+          sudo apt-get update -y &&
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl gnupg &&
+          curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - &&
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs
+        `);
+
+        const verifyNode = await execRemote(conn, `${pathEnv}; node -v 2>/dev/null && npm -v 2>/dev/null || true`);
+        const nodeLines = verifyNode.stdout.split('\n').map(l => l.trim()).filter(Boolean);
+        if (!nodeLines.some(l => l.startsWith('v'))) {
+          throw new Error(`Node.js installation failed on target server. Output: ${verifyNode.stdout}`);
+        }
+        log('NODE', `Node.js (${nodeLines[0]}) and npm (${nodeLines[1] || 'ok'}) installed successfully.`, colors.green);
       } else {
-        log('PM2', 'PM2 is installed and ready.', colors.green);
+        const nodeVer = nodeCheck.stdout.split('\n').filter(l => l.startsWith('v')).pop() || 'installed';
+        log('NODE', `Node.js & npm are installed and ready (${nodeVer}).`, colors.green);
       }
+
+      // 4. PM2 Process Supervisor
+      log('PM2', 'Checking PM2 installation on server...', colors.yellow);
+      const pm2Check = await execRemote(conn, `${pathEnv}; (which pm2 && pm2 -v) || true`);
+      const hasPm2 = pm2Check.stdout.includes('pm2') || pm2Check.stdout.match(/\d+\.\d+\.\d+/);
+
+      if (!hasPm2) {
+        log('PM2', 'PM2 not found. Installing PM2 globally via npm...', colors.magenta);
+        await execRemote(conn, `
+          ${pathEnv};
+          sudo npm install -g pm2 2>/dev/null || npm install -g pm2;
+          PM2_BIN=\$(which pm2 2>/dev/null || find /usr -name pm2 -type f -perm /111 2>/dev/null | head -n 1);
+          if [ -n "$PM2_BIN" ] && [ ! -f /usr/local/bin/pm2 ]; then
+            sudo ln -sf "$PM2_BIN" /usr/local/bin/pm2 2>/dev/null || true;
+          fi
+        `);
+
+        const verifyPm2 = await execRemote(conn, `${pathEnv}; pm2 -v 2>/dev/null || true`);
+        const pm2Ver = verifyPm2.stdout.trim() || 'latest';
+        log('PM2', `PM2 (v${pm2Ver}) installed globally and ready.`, colors.green);
+      } else {
+        const pm2Ver = pm2Check.stdout.split('\n').filter(l => l.match(/^\d+\.\d+/)).pop() || 'ready';
+        log('PM2', `PM2 is installed and ready (v${pm2Ver}).`, colors.green);
+      }
+
+      // Ensure PM2 system startup hook is configured
+      await execRemote(conn, `
+        ${pathEnv};
+        pm2 startup 2>/dev/null ||
+        sudo env PATH=$PATH:/usr/bin /usr/local/bin/pm2 startup systemd -u ${CONFIG.username} --hp /home/${CONFIG.username} 2>/dev/null || true
+      `);
 
       // Pre-build images in background while containers continue to serve live traffic (zero-downtime build)
       const serviceTarget = CONFIG.service || '';

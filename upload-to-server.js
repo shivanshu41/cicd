@@ -301,7 +301,11 @@ function execRemote(conn, command, showOutput = CONFIG.debug) {
       stream.on('close', (code) => {
         debugLog('REMOTE_EXEC', `Finished with exit code ${code}`);
         if (code === 0 || command.includes('|| true')) {
-          resolve(stdout.trim());
+          const res = new String(stdout.trim());
+          res.stdout = stdout.trim();
+          res.stderr = stderr.trim();
+          res.code = code;
+          resolve(res);
         } else {
           reject(new Error(`Remote command failed (code ${code}): ${stderr || stdout}`));
         }
@@ -651,6 +655,14 @@ async function main() {
     }
 
     try {
+      // Ensure required remote extraction tools are present
+      const reqCheck = (await execRemote(conn, 'which tar gzip || true')) || '';
+      const reqStr = typeof reqCheck === 'object' && reqCheck.stdout !== undefined ? reqCheck.stdout : String(reqCheck);
+      if (!reqStr.includes('tar') || !reqStr.includes('gzip')) {
+        log('PREREQ', 'Missing tar/gzip on server. Installing required extraction utilities...', colors.yellow);
+        await execRemote(conn, 'sudo apt-get update -y && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tar gzip');
+      }
+
       debugLog('CLEANUP', 'Removing any leftover temporary upload archives...');
       await execRemote(conn, `rm -f /home/${CONFIG.username}/phc_upload_temp_*.tar.gz`);
 

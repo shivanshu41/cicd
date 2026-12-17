@@ -42,29 +42,78 @@ command_exists() {
     command -v "$1" >/dev/null 2>&1
 }
 
-# Function to check Docker installation
+# Function to check and install all server prerequisites (Docker, Node.js, PM2, utilities)
 check_docker() {
-    print_step "Checking Docker and Docker Compose prerequisites..."
+    print_step "Checking and verifying server prerequisites (Docker, Node.js, PM2)..."
     
+    # 1. Base tools
+    local missing_base=""
+    for cmd in curl ca-certificates gnupg tar gzip; do
+        if ! command_exists "$cmd"; then
+            missing_base="$missing_base $cmd"
+        fi
+    done
+    if [ -n "$missing_base" ]; then
+        print_warning "Missing base packages: $missing_base. Installing..."
+        sudo apt-get update -y && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y curl wget git ca-certificates gnupg tar gzip
+    fi
+
+    # 2. Docker & Compose
     if ! command_exists docker; then
-        print_error "Docker is not installed. Please install Docker first."
-        print_status "Visit: https://docs.docker.com/get-docker/"
-        exit 1
+        print_warning "Docker is not installed. Installing Docker CE and Compose plugin..."
+        local os_id=$(. /etc/os-release && echo "$ID")
+        local codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
+        local docker_url="https://download.docker.com/linux/ubuntu"
+        [ "$os_id" = "debian" ] && docker_url="https://download.docker.com/linux/debian"
+        sudo apt-get update -y
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl gnupg
+        sudo install -m 0755 -d /etc/apt/keyrings
+        sudo curl -fsSL "$docker_url/gpg" -o /etc/apt/keyrings/docker.asc
+        sudo chmod a+r /etc/apt/keyrings/docker.asc
+        echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] $docker_url $codename stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+        sudo apt-get update -y
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+        sudo usermod -aG docker "$USER" 2>/dev/null || true
+        sudo systemctl enable --now docker
+        print_status "Docker and Compose plugin installed successfully."
+    else
+        if ! command_exists docker-compose && ! docker compose version >/dev/null 2>&1; then
+            print_warning "Docker Compose is missing. Installing docker-compose-plugin..."
+            sudo apt-get update -y && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker-compose-plugin 2>/dev/null || true
+        fi
+        sudo systemctl is-active --quiet docker || sudo systemctl start docker
+        sudo usermod -aG docker "$USER" 2>/dev/null || true
     fi
-    
-    if ! command_exists docker-compose && ! docker compose version >/dev/null 2>&1; then
-        print_error "Docker Compose is not installed."
-        print_status "Visit: https://docs.docker.com/compose/install/"
-        exit 1
+
+    # 3. Node.js & npm (v20 LTS)
+    if ! command_exists node || ! command_exists npm; then
+        print_warning "Node.js / npm not found. Installing Node.js 20 LTS via NodeSource..."
+        curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs
+        print_status "Node.js $(node -v) & npm $(npm -v) installed."
+    else
+        print_status "Node.js $(node -v) & npm $(npm -v) verified."
     fi
-    
+
+    # 4. PM2 Process Supervisor
+    if ! command_exists pm2; then
+        print_warning "PM2 is not installed. Installing PM2 globally via npm..."
+        sudo npm install -g pm2 || npm install -g pm2
+        print_status "PM2 $(pm2 -v) installed successfully."
+    else
+        print_status "PM2 $(pm2 -v) verified."
+    fi
+
     # Check if Docker daemon is running
     if ! docker info >/dev/null 2>&1; then
-        print_error "Docker daemon is not running. Please start Docker."
-        exit 1
+        sudo systemctl start docker 2>/dev/null || true
+        if ! docker info >/dev/null 2>&1; then
+            print_error "Docker daemon is not running. Please check: sudo systemctl status docker"
+            exit 1
+        fi
     fi
     
-    print_status "Docker runtime verified successfully."
+    print_status "All prerequisites (Docker, Node.js, PM2) verified and ready."
 }
 
 # Function to setup environment

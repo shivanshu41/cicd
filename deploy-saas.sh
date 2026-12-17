@@ -33,8 +33,35 @@ if [ ! -f "docker-compose.prod.yml" ]; then
 fi
 
 if ! command -v docker >/dev/null 2>&1; then
-    log_err "Docker is not installed or not in PATH."
-    exit 1
+    log_warn "Docker is not installed. Installing Docker CE and Compose plugin..."
+    sudo apt-get update -y
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl gnupg
+    sudo install -m 0755 -d /etc/apt/keyrings
+    os_id=$(. /etc/os-release && echo "$ID")
+    codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
+    docker_url="https://download.docker.com/linux/ubuntu"
+    [ "$os_id" = "debian" ] && docker_url="https://download.docker.com/linux/debian"
+    sudo curl -fsSL "$docker_url/gpg" -o /etc/apt/keyrings/docker.asc
+    sudo chmod a+r /etc/apt/keyrings/docker.asc
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] $docker_url $codename stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+    sudo apt-get update -y
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+    sudo usermod -aG docker "$USER" 2>/dev/null || true
+    sudo systemctl enable --now docker
+    log_info "Docker and Compose plugin installed successfully."
+fi
+
+if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+    log_warn "Node.js / npm not found. Installing Node.js 20 LTS via NodeSource..."
+    curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs
+    log_info "Node.js $(node -v) and npm $(npm -v) installed."
+fi
+
+if ! command -v pm2 >/dev/null 2>&1; then
+    log_warn "PM2 not found. Installing PM2 globally via npm..."
+    sudo npm install -g pm2 || npm install -g pm2
+    log_info "PM2 $(pm2 -v) installed."
 fi
 
 # 2. Setup production environment files
