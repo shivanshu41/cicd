@@ -30,6 +30,12 @@
 const { Client } = require('ssh2');
 const path = require('path');
 const fs = require('fs');
+const {
+  detectProjectType,
+  resolveNonContainerizedServicePlan,
+  discoverDefaultNonContainerService,
+  getSupportedProjectTypes
+} = require('./project-types');
 
 // --- CLI FLAG PARSER ---
 function parseArgs() {
@@ -158,6 +164,122 @@ if (cliFlags.file || cliFlags.f) {
   defaultCompose = 'docker-compose.prod.yml';
 }
 
+const ROOT_DIR = path.resolve(__dirname, '..');
+
+function loadLocalServicesForPlans(mergedEnv, flags) {
+  const candidates = [
+    flags['services-file'],
+    mergedEnv.SERVICES_FILE,
+    path.resolve(ROOT_DIR, 'cicd.services.json'),
+    path.resolve(ROOT_DIR, 'cicd.config.json'),
+    path.resolve(ROOT_DIR, 'services.json')
+  ].filter(Boolean);
+
+  for (const f of candidates) {
+    const resolved = path.isAbsolute(f) ? f : path.resolve(ROOT_DIR, f);
+    if (!fs.existsSync(resolved)) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+      const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.services) ? parsed.services : null);
+      if (list && list.length > 0) {
+        return list
+          .map(item => {
+            const key = (item.service || item.name || item.key || '').trim().toLowerCase();
+            if (!key) return null;
+            return {
+              ...item,
+              key,
+              name: item.name || item.title || key,
+              port: parseInt(flags[`${key.replace(/_/g, '-')}-port`] || item.port || 3000, 10),
+              enabled: item.enabled !== undefined ? item.enabled : true
+            };
+          })
+          .filter(s => s && s.enabled);
+      }
+    } catch (_) {}
+  }
+
+  const def = discoverDefaultNonContainerService(ROOT_DIR, mergedEnv);
+  if (def) {
+    return [{ ...def, key: def.service }];
+  }
+  return [];
+}
+
+function resolveRemoteNonContainerPlans(flags, mergedEnv) {
+  if (flags['plans-b64']) {
+    try {
+      const decoded = JSON.parse(Buffer.from(flags['plans-b64'], 'base64').toString('utf8'));
+      if (Array.isArray(decoded)) return decoded;
+    } catch (err) {
+      throw new Error(`Invalid --plans-b64 payload: ${err.message}`);
+    }
+  }
+  const services = loadLocalServicesForPlans(mergedEnv, flags);
+  return services.map(s => resolveNonContainerizedServicePlan(ROOT_DIR, s, deployEnv));
+}
+
+function buildRemoteNonContainerEcosystem(plans, remoteDir, envName) {
+  const nodeEnv = envName === 'prod' || envName === 'production' ? 'production' : 'development';
+  const apps = plans.map(plan => {
+    const relCwd = (plan.cwd || '.').replace(/\\/g, '/');
+    const remoteCwd = relCwd === '.' ? remoteDir : path.posix.join(remoteDir, relCwd);
+    const appEnv = {
+      NODE_ENV: nodeEnv,
+      PORT: String(plan.port)
+    };
+
+    if (plan.mode === 'static' && plan.serveDir) {
+      const servePath = plan.serveDir === '.'
+        ? remoteCwd
+        : path.posix.join(remoteCwd, plan.serveDir.replace(/\\/g, '/'));
+      return {
+        name: plan.pm2Name,
+        script: 'serve',
+        cwd: remoteCwd,
+        autorestart: true,
+        env: {
+          ...appEnv,
+          PM2_SERVE_PATH: servePath,
+          PM2_SERVE_PORT: String(plan.port),
+          PM2_SERVE_SPA: plan.spa ? 'true' : 'false'
+        }
+      };
+    }
+
+    if (plan.mode === 'entry' && plan.entry) {
+      return {
+        name: plan.pm2Name,
+        script: plan.entry.replace(/\\/g, '/'),
+        cwd: remoteCwd,
+        autorestart: true,
+        watch: false,
+        env: appEnv
+      };
+    }
+
+    // Command mode (e.g. "npm run start", "node server.js", custom runner)
+    return {
+      name: plan.pm2Name,
+      script: 'bash',
+      args: ['-lc', plan.startCmd || 'npm run start'],
+      cwd: remoteCwd,
+      autorestart: true,
+      watch: false,
+      env: appEnv
+    };
+  });
+
+  return `module.exports = ${JSON.stringify({ apps }, null, 2)};\n`;
+}
+
+const mergedEnvForType = { ...cicdEnv, ...process.env };
+const localServicesForType = loadLocalServicesForPlans(mergedEnvForType, cliFlags);
+const projectTypeInfo = detectProjectType(ROOT_DIR, mergedEnvForType, cliFlags, {
+  services: localServicesForType,
+  deployEnv
+});
+
 const CONFIG = {
   host: cliFlags.host || cliFlags.h || getVal('SSH_HOST'),
   port: parseInt(cliFlags.port || cliFlags.P || getVal('SSH_PORT', 22), 10),
@@ -166,6 +288,8 @@ const CONFIG = {
   keyPath: cliFlags.key || cliFlags.k || cliFlags.keypath || cliFlags.identity || getVal('SSH_KEY_PATH', null),
   remoteDir: cliFlags.dir || cliFlags.d || cliFlags.dest || getVal('REMOTE_DIR') || getVal('SSH_DEST') || (username ? `/home/${username}/phc_commerce` : null),
   
+  projectType: projectTypeInfo.type,
+  projectTypeInfo,
   deployEnv: deployEnv,
   composeFile: defaultCompose,
   build: cliFlags.build !== undefined ? (cliFlags.build === true || cliFlags.build === 'true') : (getVal('DOCKER_BUILD') !== 'false'),
@@ -263,12 +387,14 @@ async function startPm2DockerService() {
     process.exit(1);
   }
 
+  console.log(`  ${colors.bright}Project Type:${colors.reset}     ${CONFIG.projectTypeInfo.label.toUpperCase()} (${CONFIG.projectTypeInfo.reason})`);
+  console.log(`  ${colors.bright}Supported Types:${colors.reset}  ${getSupportedProjectTypes().join(', ')}`);
   console.log(`  ${colors.bright}Target Server:${colors.reset}    ${CONFIG.username}@${CONFIG.host}:${CONFIG.port}`);
   console.log(`  ${colors.bright}Remote Path:${colors.reset}      ${CONFIG.remoteDir}`);
   console.log(`  ${colors.bright}SSH Keep-Alive:${colors.reset}   ${formatDurationHuman(CONFIG.keepaliveInterval)} (${CONFIG.keepaliveInterval} ms)`);
-  console.log(`  ${colors.bright}Build Mode:${colors.reset}       ${CONFIG.build ? 'YES (--build)' : 'NO'}`);
-  console.log(`  ${colors.bright}PM2 App Name:${colors.reset}     ${CONFIG.pm2AppName}`);
-  console.log(`  ${colors.bright}Target Service:${colors.reset}   ${CONFIG.service || 'ALL SERVICES (web, api, admin, editor)'}`);
+  console.log(`  ${colors.bright}Build Mode:${colors.reset}       ${CONFIG.build ? (CONFIG.projectType === 'containerized' ? 'YES (--build)' : 'YES (install/build)') : 'NO'}`);
+  console.log(`  ${colors.bright}PM2 App Name:${colors.reset}     ${CONFIG.projectType === 'containerized' ? CONFIG.pm2AppName : '(per-service PM2 names)'}`);
+  console.log(`  ${colors.bright}Target Service:${colors.reset}   ${CONFIG.service || 'ALL SERVICES'}`);
   console.log(`  ${colors.bright}Debug Mode:${colors.reset}       ${CONFIG.debug ? 'ENABLED' : 'DISABLED'}\n`);
 
   const conn = new Client();
@@ -289,6 +415,161 @@ async function startPm2DockerService() {
         throw new Error(`Remote directory ${CONFIG.remoteDir} does not exist on server. Please run upload first: npm run upload`);
       }
 
+      // 1. Essential System Requirements (curl, ca-certificates, gnupg, tar, gzip)
+      log('PREREQ', 'Checking essential server system requirements (curl, ca-certificates, gnupg, tar, gzip)...', colors.yellow);
+      const prereqCheck = await execRemote(conn, `
+        MISSING=""
+        for cmd in curl tar gzip; do
+          if ! command -v $cmd >/dev/null 2>&1; then
+            MISSING="$MISSING $cmd"
+          fi
+        done
+        echo "$MISSING"
+      `);
+
+      const missingPrereqs = (prereqCheck.stdout || String(prereqCheck || '')).trim();
+      if (missingPrereqs.length > 0) {
+        log('PREREQ', `Missing server utilities (${missingPrereqs}). Installing base packages...`, colors.magenta);
+        await execRemote(conn, `
+          sudo apt-get update -y &&
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y curl wget git ca-certificates gnupg tar gzip
+        `);
+        log('PREREQ', 'Essential server base utilities installed successfully.', colors.green);
+      } else {
+        log('PREREQ', 'Essential server base utilities are present.', colors.green);
+      }
+
+      const pathEnv = `export NVM_DIR="$HOME/.nvm"; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"; export PATH=$PATH:$HOME/.nvm/versions/node/$(ls $HOME/.nvm/versions/node 2>/dev/null | tail -n 1)/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`;
+
+      // 2. Node.js & npm (Required for PM2 process supervisor and native Node services)
+      log('NODE', 'Checking Node.js & npm installation on server...', colors.yellow);
+      const nodeCheck = await execRemote(conn, `${pathEnv}; (which node && which npm && node -v) || true`);
+      const hasNode = nodeCheck.stdout.includes('node') && (nodeCheck.stdout.includes('v') || nodeCheck.stdout.includes('/node'));
+
+      if (!hasNode) {
+        log('NODE', 'Node.js / npm not found on server. Installing Node.js (v20 LTS) & npm...', colors.magenta);
+        await execRemote(conn, `
+          sudo apt-get update -y &&
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl gnupg &&
+          curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - &&
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs
+        `);
+
+        const verifyNode = await execRemote(conn, `${pathEnv}; node -v 2>/dev/null && npm -v 2>/dev/null || true`);
+        const nodeLines = verifyNode.stdout.split('\n').map(l => l.trim()).filter(Boolean);
+        if (!nodeLines.some(l => l.startsWith('v'))) {
+          throw new Error(`Node.js installation failed on target server. Output: ${verifyNode.stdout}`);
+        }
+        log('NODE', `Node.js (${nodeLines[0]}) and npm (${nodeLines[1] || 'ok'}) installed successfully.`, colors.green);
+      } else {
+        const nodeVer = nodeCheck.stdout.split('\n').filter(l => l.startsWith('v')).pop() || 'installed';
+        log('NODE', `Node.js & npm are installed and ready (${nodeVer}).`, colors.green);
+      }
+
+      // 3. PM2 Process Supervisor
+      log('PM2', 'Checking PM2 installation on server...', colors.yellow);
+      const pm2Check = await execRemote(conn, `${pathEnv}; (which pm2 && pm2 -v) || true`);
+      const hasPm2 = pm2Check.stdout.includes('pm2') || pm2Check.stdout.match(/\d+\.\d+\.\d+/);
+
+      if (!hasPm2) {
+        log('PM2', 'PM2 not found. Installing PM2 globally via npm...', colors.magenta);
+        await execRemote(conn, `
+          ${pathEnv};
+          sudo npm install -g pm2 2>/dev/null || npm install -g pm2;
+          PM2_BIN=\$(which pm2 2>/dev/null || find /usr -name pm2 -type f -perm /111 2>/dev/null | head -n 1);
+          if [ -n "$PM2_BIN" ] && [ ! -f /usr/local/bin/pm2 ]; then
+            sudo ln -sf "$PM2_BIN" /usr/local/bin/pm2 2>/dev/null || true;
+          fi
+        `);
+
+        const verifyPm2 = await execRemote(conn, `${pathEnv}; pm2 -v 2>/dev/null || true`);
+        const pm2Ver = verifyPm2.stdout.trim() || 'latest';
+        log('PM2', `PM2 (v${pm2Ver}) installed globally and ready.`, colors.green);
+      } else {
+        const pm2Ver = pm2Check.stdout.split('\n').filter(l => l.match(/^\d+\.\d+/)).pop() || 'ready';
+        log('PM2', `PM2 is installed and ready (v${pm2Ver}).`, colors.green);
+      }
+
+      // Ensure PM2 system startup hook is configured
+      await execRemote(conn, `
+        ${pathEnv};
+        pm2 startup 2>/dev/null ||
+        sudo env PATH=$PATH:/usr/bin /usr/local/bin/pm2 startup systemd -u ${CONFIG.username} --hp /home/${CONFIG.username} 2>/dev/null || true
+      `);
+
+      // ------------------------------------------------------------------
+      // NON-CONTAINERIZED DEPLOYMENT PATH (Native Host + PM2)
+      // ------------------------------------------------------------------
+      if (CONFIG.projectType === 'non-containerized') {
+        const allPlans = resolveRemoteNonContainerPlans(cliFlags, mergedEnvForType);
+        const plans = CONFIG.service
+          ? allPlans.filter(p => p.key === CONFIG.service.toLowerCase())
+          : allPlans;
+
+        if (plans.length === 0) {
+          throw new Error(`No non-containerized services resolved to deploy in ${CONFIG.remoteDir}. Check cicd.services.json or pass --service.`);
+        }
+
+        log('NATIVE', `Deploying ${plans.length} non-containerized service(s) natively via PM2 (Docker skipped)...`, colors.cyan);
+
+        for (const plan of plans) {
+          const relCwd = (plan.cwd || '.').replace(/\\/g, '/');
+          const remoteCwd = relCwd === '.' ? CONFIG.remoteDir : path.posix.join(CONFIG.remoteDir, relCwd);
+
+          if (CONFIG.build && plan.installCmd) {
+            log('INSTALL', `[${plan.key}] Running "${plan.installCmd}" in ${remoteCwd}...`, colors.yellow);
+            await execRemote(conn, `${pathEnv}; cd "${remoteCwd}" && ${plan.installCmd}`, true);
+          }
+
+          if (CONFIG.build && plan.buildCmd) {
+            log('BUILD', `[${plan.key}] Running "${plan.buildCmd}" in ${remoteCwd}...`, colors.cyan);
+            await execRemote(conn, `${pathEnv}; cd "${remoteCwd}" && ${plan.buildCmd}`, true);
+          }
+
+          if (!plan.startCmd && !plan.entry && !plan.serveDir) {
+            log('WARN', `[${plan.key}] No startCmd, entry, or serveDir detected; PM2 will skip starting it until configured in cicd.services.json.`, colors.yellow);
+          }
+        }
+
+        const startablePlans = plans.filter(p => p.startCmd || p.entry || p.serveDir);
+        const ecosystemPath = `${CONFIG.remoteDir}/ecosystem.config.js`;
+        const ecosystemConfig = buildRemoteNonContainerEcosystem(startablePlans, CONFIG.remoteDir, CONFIG.deployEnv);
+        const base64Ecosystem = Buffer.from(ecosystemConfig).toString('base64');
+        await execRemote(
+          conn,
+          `sudo mkdir -p "${CONFIG.remoteDir}" && sudo chown -R ${CONFIG.username}:${CONFIG.username} "${CONFIG.remoteDir}" && echo "${base64Ecosystem}" | base64 -d | tee "${ecosystemPath}" > /dev/null`
+        );
+
+        if (CONFIG.clean) {
+          log('CLEANUP', 'Clean deploy enabled: removing previous PM2 apps for this stack...', colors.yellow);
+          const deleteCmds = startablePlans.map(p => `pm2 delete "${p.pm2Name}" 2>/dev/null || true`).join('; ');
+          if (deleteCmds) {
+            await execRemote(conn, `${pathEnv}; ${deleteCmds}; pm2 save 2>/dev/null || true`);
+          }
+        }
+
+        if (startablePlans.length > 0) {
+          log('PM2', `Starting/reloading ${startablePlans.length} PM2 service(s)...`, colors.magenta);
+          await execRemote(conn, `${pathEnv}; cd "${CONFIG.remoteDir}" && pm2 startOrReload "${ecosystemPath}" --update-env && pm2 save`, true);
+        }
+
+        log('STATUS', 'Fetching PM2 process list...', colors.green);
+        const pm2Status = await execRemote(conn, `${pathEnv}; pm2 list`, false);
+
+        console.log(`\n${colors.cyan}--- PM2 PROCESS MANAGER STATUS ---${colors.reset}`);
+        console.log(pm2Status.stdout);
+
+        console.log(`${colors.green}${colors.bright}=====================================================${colors.reset}`);
+        console.log(`${colors.green}${colors.bright}  ✔ SUCCESS: NON-CONTAINERIZED PM2 DEPLOY COMPLETED  ${colors.reset}`);
+        console.log(`${colors.green}${colors.bright}=====================================================${colors.reset}\n`);
+
+        conn.end();
+        return;
+      }
+
+      // ------------------------------------------------------------------
+      // CONTAINERIZED DEPLOYMENT PATH (Docker Compose + PM2)
+      // ------------------------------------------------------------------
       let composeFileName = CONFIG.composeFile;
       if (!composeFileName) {
         const fileCheck = await execRemote(conn, `
@@ -321,31 +602,7 @@ async function startPm2DockerService() {
 
       log('DOCKER', `Using compose configuration: ${composeFileName}`, colors.green);
 
-      // 1. Essential System Requirements (curl, ca-certificates, gnupg, tar, gzip)
-      log('PREREQ', 'Checking essential server system requirements (curl, ca-certificates, gnupg, tar, gzip)...', colors.yellow);
-      const prereqCheck = await execRemote(conn, `
-        MISSING=""
-        for cmd in curl tar gzip; do
-          if ! command -v $cmd >/dev/null 2>&1; then
-            MISSING="$MISSING $cmd"
-          fi
-        done
-        echo "$MISSING"
-      `);
-
-      const missingPrereqs = (prereqCheck.stdout || String(prereqCheck || '')).trim();
-      if (missingPrereqs.length > 0) {
-        log('PREREQ', `Missing server utilities (${missingPrereqs}). Installing base packages...`, colors.magenta);
-        await execRemote(conn, `
-          sudo apt-get update -y &&
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y curl wget git ca-certificates gnupg tar gzip
-        `);
-        log('PREREQ', 'Essential server base utilities installed successfully.', colors.green);
-      } else {
-        log('PREREQ', 'Essential server base utilities are present.', colors.green);
-      }
-
-      // 2. Docker & Docker Compose
+      // 4. Docker & Docker Compose
       log('DOCKER', 'Checking Docker & Docker Compose installation on server...', colors.yellow);
       const dockerCheck = await execRemote(conn, 'which docker || true');
       if (!dockerCheck.stdout.includes('docker')) {
@@ -386,64 +643,6 @@ async function startPm2DockerService() {
         await execRemote(conn, `sudo usermod -aG docker ${CONFIG.username} 2>/dev/null || true`);
         log('DOCKER', 'Docker & Docker Compose are installed and running.', colors.green);
       }
-
-      const pathEnv = `export NVM_DIR="$HOME/.nvm"; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"; export PATH=$PATH:$HOME/.nvm/versions/node/$(ls $HOME/.nvm/versions/node 2>/dev/null | tail -n 1)/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`;
-
-      // 3. Node.js & npm (Required for PM2 process supervisor)
-      log('NODE', 'Checking Node.js & npm installation on server...', colors.yellow);
-      const nodeCheck = await execRemote(conn, `${pathEnv}; (which node && which npm && node -v) || true`);
-      const hasNode = nodeCheck.stdout.includes('node') && (nodeCheck.stdout.includes('v') || nodeCheck.stdout.includes('/node'));
-
-      if (!hasNode) {
-        log('NODE', 'Node.js / npm not found on server. Installing Node.js (v20 LTS) & npm...', colors.magenta);
-        await execRemote(conn, `
-          sudo apt-get update -y &&
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl gnupg &&
-          curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - &&
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs
-        `);
-
-        const verifyNode = await execRemote(conn, `${pathEnv}; node -v 2>/dev/null && npm -v 2>/dev/null || true`);
-        const nodeLines = verifyNode.stdout.split('\n').map(l => l.trim()).filter(Boolean);
-        if (!nodeLines.some(l => l.startsWith('v'))) {
-          throw new Error(`Node.js installation failed on target server. Output: ${verifyNode.stdout}`);
-        }
-        log('NODE', `Node.js (${nodeLines[0]}) and npm (${nodeLines[1] || 'ok'}) installed successfully.`, colors.green);
-      } else {
-        const nodeVer = nodeCheck.stdout.split('\n').filter(l => l.startsWith('v')).pop() || 'installed';
-        log('NODE', `Node.js & npm are installed and ready (${nodeVer}).`, colors.green);
-      }
-
-      // 4. PM2 Process Supervisor
-      log('PM2', 'Checking PM2 installation on server...', colors.yellow);
-      const pm2Check = await execRemote(conn, `${pathEnv}; (which pm2 && pm2 -v) || true`);
-      const hasPm2 = pm2Check.stdout.includes('pm2') || pm2Check.stdout.match(/\d+\.\d+\.\d+/);
-
-      if (!hasPm2) {
-        log('PM2', 'PM2 not found. Installing PM2 globally via npm...', colors.magenta);
-        await execRemote(conn, `
-          ${pathEnv};
-          sudo npm install -g pm2 2>/dev/null || npm install -g pm2;
-          PM2_BIN=\$(which pm2 2>/dev/null || find /usr -name pm2 -type f -perm /111 2>/dev/null | head -n 1);
-          if [ -n "$PM2_BIN" ] && [ ! -f /usr/local/bin/pm2 ]; then
-            sudo ln -sf "$PM2_BIN" /usr/local/bin/pm2 2>/dev/null || true;
-          fi
-        `);
-
-        const verifyPm2 = await execRemote(conn, `${pathEnv}; pm2 -v 2>/dev/null || true`);
-        const pm2Ver = verifyPm2.stdout.trim() || 'latest';
-        log('PM2', `PM2 (v${pm2Ver}) installed globally and ready.`, colors.green);
-      } else {
-        const pm2Ver = pm2Check.stdout.split('\n').filter(l => l.match(/^\d+\.\d+/)).pop() || 'ready';
-        log('PM2', `PM2 is installed and ready (v${pm2Ver}).`, colors.green);
-      }
-
-      // Ensure PM2 system startup hook is configured
-      await execRemote(conn, `
-        ${pathEnv};
-        pm2 startup 2>/dev/null ||
-        sudo env PATH=$PATH:/usr/bin /usr/local/bin/pm2 startup systemd -u ${CONFIG.username} --hp /home/${CONFIG.username} 2>/dev/null || true
-      `);
 
       // Pre-build images in background while containers continue to serve live traffic (zero-downtime build)
       const serviceTarget = CONFIG.service || '';

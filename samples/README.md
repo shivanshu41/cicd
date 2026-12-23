@@ -58,6 +58,7 @@ Controls all runtime behavior, domain mode, target server credentials, and build
 
 | Parameter | Possible Values | Default | Description |
 | :--- | :--- | :--- | :--- |
+| `PROJECT_TYPE` | `auto`, `containerized`, `non-containerized` | `auto` | Auto-detects project type or forces a supported runtime (`containerized` / `non-containerized`; more types planned). |
 | `DEPLOY_ENV` | `dev`, `prod` | `dev` | **`dev`**: Uses `docker-compose.yml` with hot reloading & syncs dev envs.<br>**`prod`**: Uses `docker-compose.prod.yml` with optimized builds & updates container envs. |
 | `DOMAIN_MODE` | `free`, `domain` | `free` | **`free`**: Generates wildcard DNS via `sslip.io` (`<subdomain>-<IP>.sslip.io`). No domain registration needed!<br>**`domain`**: Binds to your custom apex domain (`TARGET_DOMAIN`). |
 | `TARGET_DOMAIN`| Domain name | `dunlin.io` | Root domain used when `DOMAIN_MODE=domain` (e.g. `dunlin.io`, `example.com`). |
@@ -109,9 +110,10 @@ Defines each microservice in your stack, its exposed local port, subdomain routi
 - **`port`** *(integer, required)*: Local host port where the container listens (`127.0.0.1:<port>`). Nginx proxies traffic here.
 - **`subdomain`** *(string, required)*: Subdomain prefix under `TARGET_DOMAIN` or `sslip.io`.
 - **`isApex`** *(boolean, optional, default: false)*: When `true`, also maps this service to the root apex domain (e.g. `https://dunlin.io` and `https://www.dunlin.io`).
-- **`path`** *(string, optional)*: URL prefix appended to the public endpoint (e.g. `"/api"`).
+- **`path`** *(string, optional)*: URL prefix appended to the public endpoint (e.g. `"/api"`). Not a filesystem path.
 - **`clientMaxBodySize`** *(string, optional)*: Sets Nginx `client_max_body_size` for this service (e.g. `"60M"`, `"500M"`).
 - **`enabled`** *(boolean, optional, default: true)*: Set to `false` to disable deployment and SSL routing for a service without removing it.
+- **Non-containerized optional fields** (`PROJECT_TYPE=non-containerized`): `cwd` (service directory relative to repo root), `installCmd`, `buildCmd`, `startCmd`, `entry`, `serveDir`, `spa`, and `pm2Name`.
 
 > [!TIP]
 > **Zero-Config Alternative:** If `cicd.services.json` is not present, the orchestrator automatically inspects `docker-compose.yml`, extracting exposed ports and service names automatically!

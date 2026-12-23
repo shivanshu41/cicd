@@ -25,6 +25,12 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
+const {
+  detectProjectType,
+  resolveNonContainerizedServicePlan,
+  discoverDefaultNonContainerService,
+  getSupportedProjectTypes
+} = require('./project-types');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 
@@ -303,7 +309,18 @@ function normalizeServiceItem(item, env = {}, cliFlags = {}) {
     enabled,
     isApex,
     path: pathVal,
-    clientMaxBodySize
+    clientMaxBodySize,
+    // Optional non-containerized runtime fields
+    cwd: item.cwd || item.dir || item.root || undefined,
+    installCmd: item.installCmd || undefined,
+    buildCmd: item.buildCmd !== undefined ? item.buildCmd : undefined,
+    startCmd: item.startCmd || undefined,
+    entry: item.entry || undefined,
+    serveDir: item.serveDir || item.outputDir || undefined,
+    pm2Name: item.pm2Name || undefined,
+    spa: item.spa !== undefined ? Boolean(item.spa) : undefined,
+    healthPath: item.healthPath || undefined,
+    envFile: item.envFile || undefined
   };
 }
 
@@ -400,8 +417,8 @@ function parseDockerComposeServices(composeFile, env = {}) {
   }
 }
 
-// Advanced dynamic service discovery across JSON config, inline definitions, and Docker Compose
-function getDiscoveredServices(rootDir, env = {}, cliFlags = {}) {
+// Load explicitly declared services (JSON file or inline env/CLI) without fallback
+function getExplicitServices(rootDir, env = {}, cliFlags = {}) {
   // Source 1: Dedicated JSON config file (e.g. cicd.services.json, cicd.config.json, services.json)
   const candidateFiles = [
     cliFlags['services-file'],
@@ -454,15 +471,34 @@ function getDiscoveredServices(rootDir, env = {}, cliFlags = {}) {
     return items.map(item => normalizeServiceItem(item, env, cliFlags)).filter(Boolean);
   }
 
-  // Source 3: Auto-Discovery from docker-compose files
-  const composeCandidates = ['docker-compose.yml', 'docker-compose.prod.yml', 'compose.yaml', 'compose.yml'];
-  for (const c of composeCandidates) {
-    const p = path.resolve(rootDir, c);
-    if (fs.existsSync(p)) {
-      const fromCompose = parseDockerComposeServices(p, env);
-      if (fromCompose.length > 0) {
-        return fromCompose.map(item => normalizeServiceItem(item, env, cliFlags)).filter(Boolean);
+  return null;
+}
+
+// Advanced dynamic service discovery across JSON config, inline definitions, Docker Compose, and native fallbacks
+function getDiscoveredServices(rootDir, env = {}, cliFlags = {}, projectType = 'containerized', explicitServices = null) {
+  if (explicitServices && explicitServices.length > 0) {
+    return explicitServices;
+  }
+
+  // Source 3: Auto-Discovery from docker-compose files (containerized projects)
+  if (projectType === 'containerized') {
+    const composeCandidates = ['docker-compose.yml', 'docker-compose.prod.yml', 'compose.yaml', 'compose.yml'];
+    for (const c of composeCandidates) {
+      const p = path.resolve(rootDir, c);
+      if (fs.existsSync(p)) {
+        const fromCompose = parseDockerComposeServices(p, env);
+        if (fromCompose.length > 0) {
+          return fromCompose.map(item => normalizeServiceItem(item, env, cliFlags)).filter(Boolean);
+        }
       }
+    }
+  }
+
+  // Source 3 (non-containerized): Single-service fallback from root package.json
+  if (projectType === 'non-containerized') {
+    const defaultNative = discoverDefaultNonContainerService(rootDir, env);
+    if (defaultNative) {
+      return [normalizeServiceItem(defaultNative, env, cliFlags)].filter(Boolean);
     }
   }
 
@@ -475,6 +511,75 @@ function getDiscoveredServices(rootDir, env = {}, cliFlags = {}) {
     { service: 'superadmin', name: 'Super Admin', subdomain: 'superadminphc', port: 3003, isApex: false }
   ];
   return standardDefaults.map(item => normalizeServiceItem(item, env, cliFlags)).filter(Boolean);
+}
+
+function runLocalExecInDir(cmd, args, cwd) {
+  return new Promise((resolve, reject) => {
+    log('EXEC', `(${path.relative(ROOT_DIR, cwd) || '.'}) ${cmd} ${args.join(' ')}`, colors.cyan);
+
+    const child = spawn(cmd, args, {
+      cwd,
+      stdio: 'inherit',
+      env: process.env,
+      shell: process.platform === 'win32'
+    });
+
+    child.on('close', code => {
+      if (code === 0) resolve();
+      else reject(new Error(`Command "${cmd} ${args.join(' ')}" exited with error code ${code}`));
+    });
+
+    child.on('error', err => reject(err));
+  });
+}
+
+function hasLocalCommand(cmd) {
+  const { spawnSync } = require('child_process');
+  const res = spawnSync(cmd, ['--version'], { stdio: 'ignore', shell: process.platform === 'win32' });
+  return res.status === 0;
+}
+
+function buildLocalPm2Ecosystem(plans, deployEnv) {
+  const apps = plans.map(plan => {
+    const absCwd = path.resolve(ROOT_DIR, plan.cwd || '.');
+    const env = {
+      NODE_ENV: deployEnv === 'prod' ? 'production' : 'development',
+      PORT: String(plan.port)
+    };
+    if (plan.mode === 'static' && plan.serveDir) {
+      return {
+        name: plan.pm2Name,
+        script: 'serve',
+        cwd: absCwd,
+        env: {
+          ...env,
+          PM2_SERVE_PATH: path.resolve(absCwd, plan.serveDir),
+          PM2_SERVE_PORT: String(plan.port),
+          PM2_SERVE_SPA: plan.spa ? 'true' : 'false'
+        }
+      };
+    }
+    if (plan.mode === 'entry' && plan.entry) {
+      return {
+        name: plan.pm2Name,
+        script: plan.entry,
+        cwd: absCwd,
+        autorestart: true,
+        env
+      };
+    }
+    const startCmd = plan.startCmd || 'npm run start';
+    return {
+      name: plan.pm2Name,
+      script: process.platform === 'win32' ? 'cmd.exe' : 'bash',
+      args: process.platform === 'win32' ? ['/c', startCmd] : ['-lc', startCmd],
+      cwd: absCwd,
+      autorestart: true,
+      env
+    };
+  });
+
+  return `module.exports = ${JSON.stringify({ apps }, null, 2)};\n`;
 }
 
 async function main() {
@@ -530,10 +635,21 @@ async function main() {
   const cfDomain = getConf('cf-domain', 'CLOUDFLARE_TUNNEL_DOMAIN', targetDomain);
   const sslEmail = getConf('email', 'SSL_EMAIL', `admin@${targetDomain}`);
 
-  // Dynamic Service Discovery from .env.cicd, process.env, and CLI
+  // Dynamic Project Type Detection & Service Discovery from .env.cicd, process.env, and CLI
   const mergedEnv = { ...cicdEnv, ...process.env };
-  const services = getDiscoveredServices(ROOT_DIR, mergedEnv, cliFlags);
+  const explicitServices = getExplicitServices(ROOT_DIR, mergedEnv, cliFlags);
+  const projectTypeInfo = detectProjectType(ROOT_DIR, mergedEnv, cliFlags, {
+    services: explicitServices || [],
+    deployEnv
+  });
+  const projectType = projectTypeInfo.type;
+  const services = getDiscoveredServices(ROOT_DIR, mergedEnv, cliFlags, projectType, explicitServices);
   const enabledServices = services.filter(s => s.enabled);
+
+  // Precompute native runtime plans for non-containerized projects
+  const nonContainerPlans = projectType === 'non-containerized'
+    ? enabledServices.map(s => resolveNonContainerizedServicePlan(ROOT_DIR, s, deployEnv))
+    : [];
 
   const dryRun = cliFlags['dry-run'] === true || cliFlags['dry-run'] === 'true';
   const syncOnly = cliFlags['sync-only'] === true || cliFlags['sync-only'] === 'true';
@@ -646,6 +762,10 @@ async function main() {
   const quickSync = cliFlags.quick !== undefined ? (cliFlags.quick === true || cliFlags.quick === 'true') : (getConf('quick', 'QUICK_SYNC', 'false') === 'true');
   const setupSsl = cliFlags['skip-ssl'] ? false : (getConf('setup-ssl', 'SETUP_SSL', 'true') === 'true');
 
+  const composeFile = projectType === 'containerized'
+    ? (projectTypeInfo.meta.composeFile || (deployEnv === 'dev' ? 'docker-compose.yml' : 'docker-compose.prod.yml'))
+    : null;
+
   console.log(`\n${colors.cyan}${colors.bright}==============================================================================${colors.reset}`);
   console.log(`${colors.cyan}${colors.bright}               DUNLIN CI/CD PIPELINE ORCHESTRATOR                             ${colors.reset}`);
   console.log(`${colors.cyan}${colors.bright}==============================================================================${colors.reset}\n`);
@@ -654,25 +774,34 @@ async function main() {
     ? (localTunnel ? (cfToken ? cfDomain : 'trycloudflare.com') : localDomain)
     : (domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain);
 
-  console.log(`  ${colors.bright}Deployment Target:${colors.reset}    ${domainMode === 'local' ? `LOCAL DOCKER${localTunnel ? ` + CLOUDFLARED (${cfToken ? 'Named Tunnel' : 'Quick Tunnel'})` : ''}` : `${sshUser}@${sshHost}:${sshPort}`}`);
+  console.log(`  ${colors.bright}Project Type:${colors.reset}         ${colors.magenta}${projectTypeInfo.label.toUpperCase()}${colors.reset} (${projectTypeInfo.reason})`);
+  console.log(`  ${colors.bright}Supported Types:${colors.reset}      ${getSupportedProjectTypes().join(', ')}`);
+  console.log(`  ${colors.bright}Deployment Target:${colors.reset}    ${domainMode === 'local' ? `LOCAL ${projectType === 'containerized' ? 'DOCKER' : 'NATIVE/PM2'}${localTunnel ? ` + CLOUDFLARED (${cfToken ? 'Named Tunnel' : 'Quick Tunnel'})` : ''}` : `${sshUser}@${sshHost}:${sshPort}`}`);
   if (domainMode !== 'local') {
     console.log(`  ${colors.bright}Remote Directory:${colors.reset}     ${remoteDir}`);
     console.log(`  ${colors.bright}SSH Keep-Alive:${colors.reset}       ${formatDurationHuman(sshKeepAlive)} (${sshKeepAlive} ms)`);
   }
-  console.log(`  ${colors.bright}Environment:${colors.reset}          ${colors.green}${deployEnv.toUpperCase()}${colors.reset} (${deployEnv === 'dev' ? 'docker-compose.yml' : 'docker-compose.prod.yml'})`);
+  console.log(`  ${colors.bright}Environment:${colors.reset}          ${colors.green}${deployEnv.toUpperCase()}${colors.reset} (${projectType === 'containerized' ? composeFile : 'native host runtime via PM2'})`);
   console.log(`  ${colors.bright}Domain Mode:${colors.reset}          ${colors.magenta}${domainMode.toUpperCase()}${colors.reset} (${effectiveTargetDomain})`);
   if (domainMode !== 'local') {
     console.log(`  ${colors.bright}Clean Deploy:${colors.reset}         ${cleanDeploy ? 'YES' : 'NO'}`);
   }
-  console.log(`  ${colors.bright}Docker Build:${colors.reset}         ${dockerBuild ? 'YES (--build)' : 'NO'}`);
+  console.log(`  ${colors.bright}Build Step:${colors.reset}           ${dockerBuild ? (projectType === 'containerized' ? 'YES (--build)' : 'YES (install/build)') : 'NO'}`);
   console.log(`  ${colors.bright}Provision SSL:${colors.reset}        ${setupSsl ? (domainMode === 'local' ? 'YES (Local Caddy/mkcert)' : 'YES') : 'NO'}`);
   if (domainMode === 'local') {
     console.log(`  ${colors.bright}Public Tunnel:${colors.reset}        ${localTunnel ? `YES (Cloudflared ${cfToken ? `Named -> ${cfDomain}` : 'Quick Tunnel'})` : 'NO (Local-only HTTPS)'}`);
   }
   console.log(`\n  ${colors.bright}Dynamically Configured Services & Port Routing (${enabledServices.length} active):${colors.reset}`);
-  enabledServices.forEach(s => {
+  enabledServices.forEach((s, idx) => {
     const icon = s.key === 'web' ? '🌐' : s.key === 'api' ? '⚙️ ' : s.key === 'admin' ? '📊' : s.key === 'editor' ? '🎨' : s.key === 'superadmin' ? '🛡️ ' : '📦';
     console.log(`    - ${icon} ${s.name.padEnd(16)}: ${colors.green}${s.publicUrl}${colors.reset} -> http://127.0.0.1:${s.port}`);
+    if (projectType === 'non-containerized' && nonContainerPlans[idx]) {
+      const p = nonContainerPlans[idx];
+      const runtimeDesc = p.mode === 'static'
+        ? `serve ${p.serveDir}${p.spa ? ' (SPA)' : ''}`
+        : (p.mode === 'entry' ? `node ${p.entry}` : (p.startCmd || 'manual start'));
+      console.log(`         ${colors.dim}cwd: ${p.cwd} | install: ${p.installCmd || 'skip'} | build: ${p.buildCmd || 'skip'} | run: ${runtimeDesc} | pm2: ${p.pm2Name}${colors.reset}`);
+    }
   });
   console.log('');
 
@@ -734,69 +863,73 @@ async function main() {
       REACT_APP_STOREFRONT_URL: storeUrl
     });
 
-    // 5. Docker container env files
-    updateEnvFile(path.resolve(ROOT_DIR, 'env.docker'), {
-      PORT: apiPort,
-      TARGET_DOMAIN: domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain,
-      FRONTEND_URL: storeUrl,
-      ADMIN_URL: adminUrl,
-      SUPERADMIN_URL: superadminUrl,
-      ALLOWED_ORIGINS: allowedOrigins
-    });
+    // 5. Docker container env files (containerized projects only)
+    if (projectType === 'containerized') {
+      updateEnvFile(path.resolve(ROOT_DIR, 'env.docker'), {
+        PORT: apiPort,
+        TARGET_DOMAIN: domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain,
+        FRONTEND_URL: storeUrl,
+        ADMIN_URL: adminUrl,
+        SUPERADMIN_URL: superadminUrl,
+        ALLOWED_ORIGINS: allowedOrigins
+      });
 
-    updateEnvFile(path.resolve(ROOT_DIR, 'env.frontend.docker'), {
-      PORT: webPort,
-      TARGET_DOMAIN: domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain,
-      NEXT_PUBLIC_API_URL: apiUrl,
-      NEXT_PUBLIC_ADMIN_URL: adminUrl,
-      NEXT_PUBLIC_EDITOR_URL: editorUrl
-    });
+      updateEnvFile(path.resolve(ROOT_DIR, 'env.frontend.docker'), {
+        PORT: webPort,
+        TARGET_DOMAIN: domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain,
+        NEXT_PUBLIC_API_URL: apiUrl,
+        NEXT_PUBLIC_ADMIN_URL: adminUrl,
+        NEXT_PUBLIC_EDITOR_URL: editorUrl
+      });
 
-    updateEnvFile(path.resolve(ROOT_DIR, 'env.admin.docker'), {
-      PORT: adminPort,
-      VITE_API_URL: apiUrl,
-      VITE_EDITOR_URL: editorUrl
-    });
+      updateEnvFile(path.resolve(ROOT_DIR, 'env.admin.docker'), {
+        PORT: adminPort,
+        VITE_API_URL: apiUrl,
+        VITE_EDITOR_URL: editorUrl
+      });
 
-    updateEnvFile(path.resolve(ROOT_DIR, 'env.editor.docker'), {
-      PORT: editorPort,
-      REACT_APP_API_URL: apiBase,
-      REACT_APP_ADMIN_URL: adminUrl,
-      REACT_APP_STOREFRONT_URL: storeUrl
-    });
+      updateEnvFile(path.resolve(ROOT_DIR, 'env.editor.docker'), {
+        PORT: editorPort,
+        REACT_APP_API_URL: apiBase,
+        REACT_APP_ADMIN_URL: adminUrl,
+        REACT_APP_STOREFRONT_URL: storeUrl
+      });
+    }
 
     log('SYNC', `Dev environment files successfully updated to ${domainMode.toUpperCase()} mode!`, colors.green);
   } else {
-    // Production: update docker env files without touching .env.production
-    updateEnvFile(path.resolve(ROOT_DIR, 'env.docker'), {
-      PORT: apiPort,
-      TARGET_DOMAIN: domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain,
-      FRONTEND_URL: storeUrl,
-      ADMIN_URL: adminUrl,
-      SUPERADMIN_URL: superadminUrl,
-      ALLOWED_ORIGINS: allowedOrigins
-    });
+    // Production: update docker env files (containerized only) without touching .env.production secrets
+    if (projectType === 'containerized') {
+      updateEnvFile(path.resolve(ROOT_DIR, 'env.docker'), {
+        PORT: apiPort,
+        TARGET_DOMAIN: domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain,
+        FRONTEND_URL: storeUrl,
+        ADMIN_URL: adminUrl,
+        SUPERADMIN_URL: superadminUrl,
+        ALLOWED_ORIGINS: allowedOrigins
+      });
 
-    updateEnvFile(path.resolve(ROOT_DIR, 'env.frontend.docker'), {
-      PORT: webPort,
-      TARGET_DOMAIN: domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain,
-      NEXT_PUBLIC_API_URL: apiUrl,
-      NEXT_PUBLIC_ADMIN_URL: adminUrl,
-      NEXT_PUBLIC_EDITOR_URL: editorUrl
-    });
+      updateEnvFile(path.resolve(ROOT_DIR, 'env.frontend.docker'), {
+        PORT: webPort,
+        TARGET_DOMAIN: domainMode === 'free' ? `${sshHost}.sslip.io` : targetDomain,
+        NEXT_PUBLIC_API_URL: apiUrl,
+        NEXT_PUBLIC_ADMIN_URL: adminUrl,
+        NEXT_PUBLIC_EDITOR_URL: editorUrl
+      });
 
-    updateEnvFile(path.resolve(ROOT_DIR, 'env.admin.docker'), {
-      PORT: adminPort,
-      VITE_API_URL: apiUrl,
-      VITE_EDITOR_URL: editorUrl
-    });
+      updateEnvFile(path.resolve(ROOT_DIR, 'env.admin.docker'), {
+        PORT: adminPort,
+        VITE_API_URL: apiUrl,
+        VITE_EDITOR_URL: editorUrl
+      });
 
-    updateEnvFile(path.resolve(ROOT_DIR, 'env.editor.docker'), {
-      PORT: editorPort,
-      REACT_APP_API_URL: apiBase,
-      REACT_APP_ADMIN_URL: adminUrl,
-      REACT_APP_STOREFRONT_URL: storeUrl
-    });
+      updateEnvFile(path.resolve(ROOT_DIR, 'env.editor.docker'), {
+        PORT: editorPort,
+        REACT_APP_API_URL: apiBase,
+        REACT_APP_ADMIN_URL: adminUrl,
+        REACT_APP_STOREFRONT_URL: storeUrl
+      });
+    }
 
     // Update subproject .env.production files so frontend docker builds bake in the correct URLs
     updateEnvFile(path.resolve(ROOT_DIR, 'phc_commerce_admin', '.env.production'), {
@@ -842,44 +975,120 @@ async function main() {
   }
 
   // ----------------------------------------------------------------------------
-  // STEP 3: Start Services (Local Docker Compose or Remote PM2 + Docker Compose)
+  // STEP 3: Build & Start Services (dispatched by detected project type)
   // ----------------------------------------------------------------------------
   if (!cliFlags['skip-server']) {
-    const composeFile = deployEnv === 'dev' ? 'docker-compose.yml' : 'docker-compose.prod.yml';
-    if (domainMode === 'local') {
-      console.log(`\n${colors.bright}------------------------------------------------------------------------------${colors.reset}`);
-      log('STEP 3', `Starting local Docker Compose stack (${composeFile})...`, colors.cyan);
-      console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}\n`);
+    const step3Handlers = {
+      containerized: async () => {
+        if (domainMode === 'local') {
+          console.log(`\n${colors.bright}------------------------------------------------------------------------------${colors.reset}`);
+          log('STEP 3', `Starting local Docker Compose stack (${composeFile})...`, colors.cyan);
+          console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}\n`);
 
-      const composeArgs = ['compose', '-f', composeFile, 'up', '-d'];
-      if (dockerBuild) composeArgs.push('--build');
-      await runLocalExec('docker', composeArgs);
-    } else {
-      console.log(`\n${colors.bright}------------------------------------------------------------------------------${colors.reset}`);
-      log('STEP 3', `Starting PM2 & Docker Compose stack (${composeFile})...`, colors.cyan);
-      console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}\n`);
+          const composeArgs = ['compose', '-f', composeFile, 'up', '-d'];
+          if (dockerBuild) composeArgs.push('--build');
+          await runLocalExec('docker', composeArgs);
+        } else {
+          console.log(`\n${colors.bright}------------------------------------------------------------------------------${colors.reset}`);
+          log('STEP 3', `Starting containerized PM2 & Docker Compose stack (${composeFile})...`, colors.cyan);
+          console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}\n`);
 
-      const serverArgs = [
-        `--host=${sshHost}`,
-        `--user=${sshUser}`,
-        `--port=${sshPort}`,
-        `--dest=${remoteDir}`,
-        `--env=${deployEnv}`,
-        `--file=${composeFile}`,
-        `--keep-alive=${sshKeepAlive}`
-      ];
-      if (sshKey) serverArgs.push(`--key=${sshKey}`);
-      if (sshPass) serverArgs.push(`--pass=${sshPass}`);
-      if (dockerBuild) serverArgs.push('--build');
-      if (cleanDeploy) serverArgs.push('--clean');
+          const serverArgs = [
+            `--host=${sshHost}`,
+            `--user=${sshUser}`,
+            `--port=${sshPort}`,
+            `--dest=${remoteDir}`,
+            `--env=${deployEnv}`,
+            `--project-type=containerized`,
+            `--file=${composeFile}`,
+            `--build=${dockerBuild ? 'true' : 'false'}`,
+            `--keep-alive=${sshKeepAlive}`
+          ];
+          if (sshKey) serverArgs.push(`--key=${sshKey}`);
+          if (sshPass) serverArgs.push(`--pass=${sshPass}`);
+          if (cleanDeploy) serverArgs.push('--clean');
 
-      // Dynamically forward all discovered service ports to PM2 server manager
-      enabledServices.forEach(s => {
-        serverArgs.push(`--${s.key}-port=${s.port}`);
-      });
+          // Dynamically forward all discovered service ports to PM2 server manager
+          enabledServices.forEach(s => {
+            serverArgs.push(`--${s.key}-port=${s.port}`);
+          });
 
-      await runCommand('start-server-pm2.js', serverArgs);
+          await runCommand('start-server-pm2.js', serverArgs);
+        }
+      },
+
+      'non-containerized': async () => {
+        if (domainMode === 'local') {
+          console.log(`\n${colors.bright}------------------------------------------------------------------------------${colors.reset}`);
+          log('STEP 3', `Building & starting local non-containerized services...`, colors.cyan);
+          console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}\n`);
+
+          for (const plan of nonContainerPlans) {
+            const absCwd = path.resolve(ROOT_DIR, plan.cwd || '.');
+            if (dockerBuild && plan.installCmd) {
+              const hasModules = fs.existsSync(path.join(absCwd, 'node_modules'));
+              if (!hasModules) {
+                log('INSTALL', `[${plan.key}] Installing dependencies in ${plan.cwd}...`, colors.yellow);
+                await runLocalExecInDir(plan.installCmd, [], absCwd);
+              }
+            }
+            if (dockerBuild && plan.buildCmd) {
+              log('BUILD', `[${plan.key}] Running build in ${plan.cwd}...`, colors.yellow);
+              await runLocalExecInDir(plan.buildCmd, [], absCwd);
+            }
+          }
+
+          if (hasLocalCommand('pm2')) {
+            const localDir = path.resolve(ROOT_DIR, '.cicd-local');
+            fs.mkdirSync(localDir, { recursive: true });
+            const ecosystemPath = path.join(localDir, 'ecosystem.config.js');
+            fs.writeFileSync(ecosystemPath, buildLocalPm2Ecosystem(nonContainerPlans, deployEnv), 'utf8');
+            log('PM2', `Starting/reloading ${nonContainerPlans.length} local service(s) via PM2...`, colors.cyan);
+            await runLocalExec('pm2', ['startOrReload', ecosystemPath, '--update-env']);
+          } else {
+            log('PM2', 'PM2 is not installed locally. Install with "npm install -g pm2" to auto-start services locally, or start them manually:', colors.yellow);
+            nonContainerPlans.forEach(p => {
+              const runDesc = p.mode === 'static'
+                ? `npx serve -s ${p.serveDir} -l ${p.port}`
+                : (p.mode === 'entry' ? `node ${p.entry}` : (p.startCmd || 'start command'));
+              console.log(`    - ${p.key} (${p.cwd}): ${runDesc}`);
+            });
+          }
+        } else {
+          console.log(`\n${colors.bright}------------------------------------------------------------------------------${colors.reset}`);
+          log('STEP 3', `Deploying non-containerized services natively via PM2...`, colors.cyan);
+          console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}\n`);
+
+          const plansB64 = Buffer.from(JSON.stringify(nonContainerPlans), 'utf8').toString('base64');
+          const serverArgs = [
+            `--host=${sshHost}`,
+            `--user=${sshUser}`,
+            `--port=${sshPort}`,
+            `--dest=${remoteDir}`,
+            `--env=${deployEnv}`,
+            `--project-type=non-containerized`,
+            `--build=${dockerBuild ? 'true' : 'false'}`,
+            `--keep-alive=${sshKeepAlive}`,
+            `--plans-b64=${plansB64}`
+          ];
+          if (sshKey) serverArgs.push(`--key=${sshKey}`);
+          if (sshPass) serverArgs.push(`--pass=${sshPass}`);
+          if (cleanDeploy) serverArgs.push('--clean');
+
+          enabledServices.forEach(s => {
+            serverArgs.push(`--${s.key}-port=${s.port}`);
+          });
+
+          await runCommand('start-server-pm2.js', serverArgs);
+        }
+      }
+    };
+
+    const handler = step3Handlers[projectType];
+    if (!handler) {
+      throw new Error(`No Step 3 deployment handler registered for project type "${projectType}".`);
     }
+    await handler();
   }
 
   // ----------------------------------------------------------------------------
@@ -887,26 +1096,30 @@ async function main() {
   // ----------------------------------------------------------------------------
   if (setupSsl) {
     if (domainMode === 'local') {
-      console.log(`\n${colors.bright}------------------------------------------------------------------------------${colors.reset}`);
-      log('STEP 4', `Configuring Local HTTPS Reverse Proxy & SSL (${localDomain})...`, colors.cyan);
-      console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}\n`);
+      if (!hasLocalCommand('docker')) {
+        log('LOCAL-SSL', 'Docker CLI not found locally; skipping Caddy local SSL proxy (requires Docker).', colors.yellow);
+      } else {
+        console.log(`\n${colors.bright}------------------------------------------------------------------------------${colors.reset}`);
+        log('STEP 4', `Configuring Local HTTPS Reverse Proxy & SSL (${localDomain})...`, colors.cyan);
+        console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}\n`);
 
-      const localSslArgs = [
-        `--local-domain=${localDomain}`,
-        `--services=${enabledServices.map(s => s.key).join(',')}`
-      ];
-      const localHttpPort = getConf('local-http-port', 'LOCAL_HTTP_PORT', null);
-      const localHttpsPort = getConf('local-https-port', 'LOCAL_HTTPS_PORT', null);
-      if (localHttpPort) localSslArgs.push(`--http-port=${localHttpPort}`);
-      if (localHttpsPort) localSslArgs.push(`--https-port=${localHttpsPort}`);
-      enabledServices.forEach(s => {
-        localSslArgs.push(`--${s.key}-port=${s.port}`);
-        localSslArgs.push(`--${s.key}-sub=${s.subdomain}`);
-        if (s.isApex) localSslArgs.push(`--${s.key}-apex=true`);
-        if (s.path) localSslArgs.push(`--${s.key}-path=${s.path}`);
-      });
+        const localSslArgs = [
+          `--local-domain=${localDomain}`,
+          `--services=${enabledServices.map(s => s.key).join(',')}`
+        ];
+        const localHttpPort = getConf('local-http-port', 'LOCAL_HTTP_PORT', null);
+        const localHttpsPort = getConf('local-https-port', 'LOCAL_HTTPS_PORT', null);
+        if (localHttpPort) localSslArgs.push(`--http-port=${localHttpPort}`);
+        if (localHttpsPort) localSslArgs.push(`--https-port=${localHttpsPort}`);
+        enabledServices.forEach(s => {
+          localSslArgs.push(`--${s.key}-port=${s.port}`);
+          localSslArgs.push(`--${s.key}-sub=${s.subdomain}`);
+          if (s.isApex) localSslArgs.push(`--${s.key}-apex=true`);
+          if (s.path) localSslArgs.push(`--${s.key}-path=${s.path}`);
+        });
 
-      await runCommand('setup-local-ssl.js', localSslArgs);
+        await runCommand('setup-local-ssl.js', localSslArgs);
+      }
     } else {
       console.log(`\n${colors.bright}------------------------------------------------------------------------------${colors.reset}`);
       log('STEP 4', `Configuring Nginx Reverse Proxy & SSL (${domainMode === 'free' ? 'free sslip.io' : targetDomain})...`, colors.cyan);
@@ -949,9 +1162,10 @@ async function main() {
   console.log(`\n${colors.green}${colors.bright}==============================================================================${colors.reset}`);
   console.log(`${colors.green}${colors.bright}             ✔ CI/CD DEPLOYMENT COMPLETED SUCCESSFULLY!                       ${colors.reset}`);
   console.log(`${colors.green}${colors.bright}==============================================================================${colors.reset}\n`);
+  console.log(`  ${colors.bright}Project Type:${colors.reset}          ${projectTypeInfo.label.toUpperCase()} (${projectTypeInfo.source})`);
   console.log(`  ${colors.bright}Deployed Environment:${colors.reset}  ${deployEnv.toUpperCase()}`);
   console.log(`  ${colors.bright}Deployed Mode:${colors.reset}         ${domainMode.toUpperCase()}`);
-  console.log(`  ${colors.bright}Target Server:${colors.reset}         ${domainMode === 'local' ? 'Local Docker' : `${sshUser}@${sshHost}`}`);
+  console.log(`  ${colors.bright}Target Server:${colors.reset}         ${domainMode === 'local' ? (projectType === 'containerized' ? 'Local Docker' : 'Local Native/PM2') : `${sshUser}@${sshHost}`}`);
   console.log(`\n  ${colors.bright}Active Service URLs & Host Ports (${enabledServices.length} total):${colors.reset}`);
   enabledServices.forEach(s => {
     const icon = s.key === 'web' ? '🌐' : s.key === 'api' ? '⚙️ ' : s.key === 'admin' ? '📊' : s.key === 'editor' ? '🎨' : s.key === 'superadmin' ? '🛡️ ' : '📦';

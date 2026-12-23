@@ -47,6 +47,16 @@
     // If set to false, Nginx routing and SSL provisioning for this service are skipped.
     // Defaults to true.
     "enabled": true
+
+    // --- Optional Non-Containerized Runtime Fields (PROJECT_TYPE=non-containerized) ---
+    // "cwd": "frontend",          // Service directory relative to repo root (default: ".")
+    // "installCmd": "npm ci",     // Override dependency install command
+    // "buildCmd": "npm run build",// Override build command ("" to skip)
+    // "startCmd": "npm run start",// Custom start command run under PM2
+    // "entry": "server.js",       // Script entry file run under PM2
+    // "serveDir": "dist",         // Static build directory served via `pm2 serve`
+    // "spa": true,                // Enable SPA fallback for serveDir (default: true)
+    // "pm2Name": "my-web"         // Custom PM2 process name
   },
   {
     "service": "api",

@@ -1,8 +1,41 @@
 # Dunlin CI/CD
 
-A modular CI/CD deployment toolkit for multi-service Docker Compose stacks—supporting remote VPS/EC2 deployments (SSH streaming, PM2 supervision, Nginx + Let's Encrypt SSL) as well as local Docker deployments with local HTTPS (`Caddy` + `mkcert`) and optional Cloudflare Tunnel (`cloudflared`) public HTTPS URLs.
+A modular CI/CD deployment toolkit that **automatically detects your project type** and runs the matching deployment workflow—supporting remote VPS/EC2 deployments (SSH streaming, PM2 supervision, Nginx + Let's Encrypt SSL) as well as local development deployments with HTTPS (`Caddy` + `mkcert`) and optional Cloudflare Tunnel (`cloudflared`) public HTTPS URLs.
+
+> [!NOTE]
+> **Supported Project Types (Extensible):**
+> Currently supported: **`containerized`** and **`non-containerized`**.
+> The detection engine (`scripts/project-types.js`) uses a central registry so additional project types can be introduced in future releases without rewriting the orchestrator.
 
 Repository: [https://github.com/shivanshu41/cicd.git](https://github.com/shivanshu41/cicd.git)
+
+---
+
+## Project Type Detection
+
+The pipeline automatically detects whether your repository is **`containerized`** or **`non-containerized`** and adjusts Step 1 (env sync), Step 3 (build & start), and server prerequisites accordingly.
+
+### Resolution Priority
+1. **CLI flag** — `--project-type=<type>` (alias `--type=<type>`)
+2. **Environment variable** — `PROJECT_TYPE=<type>` in process env or `.env.cicd`
+3. **Auto-detection** (default when `PROJECT_TYPE=auto` or unset)
+
+### Currently Supported Types
+
+| Type | Aliases | How It Is Auto-Detected | Build & Runtime Behavior |
+| :--- | :--- | :--- | :--- |
+| **`containerized`** | `docker`, `compose`, `docker-compose`, `container` | Any Compose file (`docker-compose.yml`, `docker-compose.prod.yml`, `docker-compose.yaml`, `compose.yaml`, `compose.yml`) or `Dockerfile*` in the repo root or a service directory | Syncs `env*.docker` files; installs Docker/Compose on remote host; builds and starts containers via `docker compose` (with PM2 supervision config). |
+| **`non-containerized`** | `native`, `bare-metal`, `pm2`, `node`, `static`, `non_containerized` | No container manifest found, AND any native marker (`package.json`, `ecosystem.config.*`, `requirements.txt`, `go.mod`, `Cargo.toml`, `pom.xml`, `index.html`) or native service fields (`cwd`, `installCmd`, `buildCmd`, `startCmd`, `entry`, `serveDir`, `pm2Name`) in `cicd.services.json` | Skips `env*.docker` and skips Docker installation on remote host; runs per-service install/build commands and starts/reloads processes natively with **PM2** (Node apps, custom commands, or static SPAs via `pm2 serve`). |
+
+*More project types will be added to `scripts/project-types.js` in the future. Passing an unsupported value fails fast with the list of currently supported types.*
+
+### Example: Override Project Type
+```bash
+npm run cicd:dry -- --project-type=containerized
+npm run cicd:dry -- --project-type=non-containerized
+# Or in .env.cicd:
+PROJECT_TYPE=auto   # auto | containerized | non-containerized
+```
 
 ---
 
@@ -19,9 +52,10 @@ scripts/
 │   ├── env.docker.sample                # Docker container env template
 │   ├── package.sample.json              # NPM scripts & devDependencies snippet
 │   └── README.md                        # Samples quickstart
+├── project-types.js                     # Extensible project type registry & auto-detector
 ├── run-cicd.js                          # Master pipeline orchestrator
 ├── upload-to-server.js                  # SSH/SFTP streaming & incremental sync
-├── start-server-pm2.js                  # Remote Docker Compose & PM2 supervision
+├── start-server-pm2.js                  # Remote runtime runner (Docker Compose or native PM2)
 ├── setup-ssl-domain.js                  # Remote Nginx reverse proxy & Certbot SSL
 ├── setup-local-ssl.js                   # Local Caddy + mkcert HTTPS reverse proxy
 ├── local-tunnel.js                      # Cloudflared HTTPS tunnel manager (Docker)
@@ -123,7 +157,50 @@ Define your exposed services, ports, and subdomains:
 ]
 ```
 
-If `SERVICES_FILE` is omitted, `run-cicd.js` falls back to inline `SERVICES` (e.g. `web:3000@feedback, agent:4000@agent`) or auto-discovers exposed ports from `docker-compose.yml`.
+If `SERVICES_FILE` is omitted, `run-cicd.js` falls back to inline `SERVICES` (e.g. `web:3000@feedback, agent:4000@agent`), auto-discovers exposed ports from `docker-compose.yml` (for `containerized` projects), or falls back to a single service from root `package.json` (for `non-containerized` projects).
+
+#### Optional Non-Containerized Service Fields (`cicd.services.json`)
+
+When running a **`non-containerized`** project, each service entry may also specify native runtime fields (all optional; missing values are auto-detected from `package.json` and project files):
+
+```json
+[
+  {
+    "service": "api",
+    "name": "Backend API",
+    "port": 5000,
+    "subdomain": "api",
+    "path": "/api",
+    "cwd": "backend",
+    "installCmd": "npm ci",
+    "buildCmd": "",
+    "entry": "server.js",
+    "pm2Name": "my-api",
+    "enabled": true
+  },
+  {
+    "service": "web",
+    "name": "Frontend SPA",
+    "port": 3000,
+    "subdomain": "app",
+    "isApex": true,
+    "cwd": "frontend",
+    "buildCmd": "npm run build",
+    "serveDir": "dist",
+    "spa": true,
+    "enabled": true
+  }
+]
+```
+
+- `cwd` (alias `dir` / `root`): Service directory relative to the repo root (default: `.`). Note that `path` remains the **public URL prefix**, not a filesystem path.
+- `installCmd`: Dependency install command (auto-detected as `npm ci` or `npm install` when `package.json` exists).
+- `buildCmd`: Build command (auto-detected as `npm run build` when `package.json` defines a `build` script; set `""` to skip).
+- `startCmd`: Custom start command executed via PM2 (e.g. `"npm run start"`).
+- `entry`: Script entry file executed by PM2 (e.g. `"server.js"`).
+- `serveDir` (alias `outputDir`): Static build directory served via `pm2 serve` (e.g. `"dist"`, `"build"`, `"out"`).
+- `spa`: Enable SPA fallback for `serveDir` (default: `true`).
+- `pm2Name`: Custom PM2 process name (default: `<repo>-<service>`).
 
 ---
 
@@ -207,6 +284,7 @@ npm run cicd:tunnel
 
 | Variable | Required | Default | Description |
 | :--- | :--- | :--- | :--- |
+| `PROJECT_TYPE` | No | `auto` | Project type: `auto` (detect automatically), `containerized`, or `non-containerized` (more types planned). |
 | `DEPLOY_ENV` | No | `dev` | `dev` (`docker-compose.yml`) or `prod` / `production` (`docker-compose.prod.yml`). |
 | `NODE_ENV` | No | `development` | Node environment (`development` or `production`). |
 | `DOMAIN_MODE` | No | `free` | Routing mode: `domain` (custom domain), `free` (`sslip.io`), or `local` (local Docker + SSL). |
@@ -258,13 +336,20 @@ npm run cicd:tunnel
 
 ```mermaid
 flowchart TD
-    A["Read .env.cicd & CLI flags"] --> B["Step 1: Sync .env & CORS origins"]
+    A["Read .env.cicd & CLI flags"] --> P["Detect Project Type (project-types.js)"]
+    P --> B["Step 1: Sync .env & CORS origins"]
     B --> C{"DOMAIN_MODE"}
     C -- "domain / free" --> D["Step 2: Stream upload via SSH (upload-to-server.js)"]
-    D --> E["Step 3: Remote Docker Compose + PM2 (start-server-pm2.js)"]
+    D --> T{"Project Type"}
+    T -- "containerized" --> E["Step 3: Remote Docker Compose + PM2 (start-server-pm2.js)"]
+    T -- "non-containerized" --> N["Step 3: Native install/build + PM2 (start-server-pm2.js)"]
     E --> F["Step 4: Nginx + Let's Encrypt SSL (setup-ssl-domain.js)"]
-    C -- "local" --> G["Step 3: Local docker compose up -d"]
+    N --> F
+    C -- "local" --> LT{"Project Type"}
+    LT -- "containerized" --> G["Step 3: Local docker compose up -d"]
+    LT -- "non-containerized" --> LN["Step 3: Local install/build + PM2"]
     G --> H["Step 4: Local Caddy + mkcert SSL (setup-local-ssl.js)"]
+    LN --> H
     H --> I{"LOCAL_TUNNEL=true?"}
     I -- "Yes" --> J["Step 5: Cloudflared tunnel (local-tunnel.js)"]
     I -- "No" --> K["Done (https://localhost)"]
@@ -273,10 +358,12 @@ flowchart TD
 ### Common CLI Overrides
 
 ```bash
-npm run cicd:dry                                          # Preview resolved URLs & ports
+npm run cicd:dry                                          # Preview detected project type, URLs & ports
+npm run cicd -- --project-type=containerized              # Force containerized mode
+npm run cicd -- --project-type=non-containerized          # Force non-containerized (native PM2) mode
 npm run cicd:sync                                         # Sync .env files only
-npm run cicd -- --mode=local --no-build                   # Local deploy without rebuilding images
+npm run cicd -- --mode=local --no-build                   # Local deploy without rebuilding images/apps
 npm run cicd -- --mode=local --local-https-port=8443      # Local HTTPS on custom port
-npm run cicd -- --mode=local --tunnel                     # Local Docker + self-hosted SSH tunnel
+npm run cicd -- --mode=local --tunnel                     # Local Docker + Cloudflared tunnel
 npm run cicd -- --host=54.210.12.34 --mode=free --clean   # Remote deploy to free sslip.io
 ```
