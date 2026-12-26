@@ -303,6 +303,17 @@ npm run cicd:tunnel
 | `CLOUDFLARE_TUNNEL_DOMAIN` | If token set | `<TARGET_DOMAIN>` | Domain mapped to your Named Cloudflare Tunnel (e.g., `dunlin.io`). |
 | `CLOUDFLARE_TUNNEL_SUBDOMAIN_PREFIX` | No | *(empty)* | Optional prefix for Named Tunnel subdomains (e.g., `local-` → `local-feedback.dunlin.io`). |
 
+```env
+# Explicit Local Setup
+# LOCAL_DOMAIN=localhost
+# LOCAL_HTTP_PORT=80
+# LOCAL_HTTPS_PORT=8443
+# LOCAL_TUNNEL=true     # if true will spawn a cloudflare tunnel
+# CLOUDFLARE_TUNNEL_TOKEN=
+# CLOUDFLARE_TUNNEL_DOMAIN=dunlin.io
+# CLOUDFLARE_TUNNEL_SUBDOMAIN_PREFIX=local-
+```
+
 ### 3. Remote Server SSH (`DOMAIN_MODE=domain` or `free`)
 
 *Not required when `DOMAIN_MODE=local`.*
