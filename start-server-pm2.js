@@ -299,6 +299,7 @@ const CONFIG = {
   dryRun: cliFlags['dry-run'] || false,
   
   pm2AppName: cliFlags['pm2-name'] || cliFlags.name || cliFlags.app || process.env.PM2_NAME || process.env.APP_NAME || 'phc-commerce-docker',
+  nodeVersion: String(cliFlags['node-version'] || getVal('NODE_VERSION', '20')).replace(/^v/i, '').split('.')[0] || '20',
   debug: cliFlags.debug || cliFlags.v || getVal('VERBOSE') === 'true',
   keepaliveInterval: parseKeepAlive(
     cliFlags['keep-alive'] || cliFlags.keepalive || cliFlags.keepAlive ||
@@ -447,11 +448,11 @@ async function startPm2DockerService() {
       const hasNode = nodeCheck.stdout.includes('node') && (nodeCheck.stdout.includes('v') || nodeCheck.stdout.includes('/node'));
 
       if (!hasNode) {
-        log('NODE', 'Node.js / npm not found on server. Installing Node.js (v20 LTS) & npm...', colors.magenta);
+        log('NODE', `Node.js / npm not found on server. Installing Node.js (v${CONFIG.nodeVersion}.x) & npm...`, colors.magenta);
         await execRemote(conn, `
           sudo apt-get update -y &&
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl gnupg &&
-          curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - &&
+          curl -fsSL https://deb.nodesource.com/setup_${CONFIG.nodeVersion}.x | sudo -E bash - &&
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs
         `);
 

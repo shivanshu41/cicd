@@ -815,24 +815,25 @@ async function main() {
   // ----------------------------------------------------------------------------
   log('SYNC', `Synchronizing environment files for ${deployEnv.toUpperCase()} deployment...`, colors.yellow);
 
+  const rootEnvUpdates = {
+    TARGET_DOMAIN: effectiveTargetDomain,
+    ALLOWED_ORIGINS: allowedOrigins
+  };
+  enabledServices.forEach(s => {
+    rootEnvUpdates[`${s.prefix}_PORT`] = s.port;
+    rootEnvUpdates[`${s.prefix}_URL`] = s.publicUrl;
+    if (s.isApex) rootEnvUpdates.PORT = s.port;
+  });
+  if (storeUrl) {
+    rootEnvUpdates.NEXT_PUBLIC_APP_URL = storeUrl;
+    rootEnvUpdates.VITE_API_ORIGIN = storeUrl;
+  }
+  if (apiUrl) rootEnvUpdates.NEXT_PUBLIC_API_URL = apiUrl;
+  if (adminUrl) rootEnvUpdates.NEXT_PUBLIC_ADMIN_URL = adminUrl;
+  if (editorUrl) rootEnvUpdates.NEXT_PUBLIC_EDITOR_URL = editorUrl;
+
   if (deployEnv === 'dev') {
     // 1. Root .env
-    const rootEnvUpdates = {
-      TARGET_DOMAIN: effectiveTargetDomain,
-      ALLOWED_ORIGINS: allowedOrigins
-    };
-    enabledServices.forEach(s => {
-      rootEnvUpdates[`${s.prefix}_PORT`] = s.port;
-      rootEnvUpdates[`${s.prefix}_URL`] = s.publicUrl;
-      if (s.isApex) rootEnvUpdates.PORT = s.port;
-    });
-    if (storeUrl) {
-      rootEnvUpdates.NEXT_PUBLIC_APP_URL = storeUrl;
-      rootEnvUpdates.VITE_API_ORIGIN = storeUrl;
-    }
-    if (apiUrl) rootEnvUpdates.NEXT_PUBLIC_API_URL = apiUrl;
-    if (adminUrl) rootEnvUpdates.NEXT_PUBLIC_ADMIN_URL = adminUrl;
-    if (editorUrl) rootEnvUpdates.NEXT_PUBLIC_EDITOR_URL = editorUrl;
     updateEnvFile(path.resolve(ROOT_DIR, '.env'), rootEnvUpdates);
 
     // 2. phc_express/.env and phc_express/.env.dev
@@ -898,7 +899,10 @@ async function main() {
 
     log('SYNC', `Dev environment files successfully updated to ${domainMode.toUpperCase()} mode!`, colors.green);
   } else {
-    // Production: update docker env files (containerized only) without touching .env.production secrets
+    // Production: sync root .env service URLs/ports (used by docker-compose.prod.yml)
+    // and docker env files (containerized only) without touching .env.production secrets
+    updateEnvFile(path.resolve(ROOT_DIR, '.env'), rootEnvUpdates);
+
     if (projectType === 'containerized') {
       updateEnvFile(path.resolve(ROOT_DIR, 'env.docker'), {
         PORT: apiPort,
