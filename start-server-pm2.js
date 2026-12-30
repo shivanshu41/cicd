@@ -292,6 +292,7 @@ const CONFIG = {
   projectTypeInfo,
   deployEnv: deployEnv,
   composeFile: defaultCompose,
+  composeEnvFile: (cliFlags['env-file'] || cliFlags['compose-env-file'] || getVal('COMPOSE_ENV_FILE', '') || '').toString().trim(),
   build: cliFlags.build !== undefined ? (cliFlags.build === true || cliFlags.build === 'true') : (getVal('DOCKER_BUILD') !== 'false'),
   clean: cliFlags.clean !== undefined ? (cliFlags.clean === true || cliFlags.clean === 'true') : (getVal('CLEAN_DEPLOY') === 'true'),
   recreate: cliFlags.recreate || false,
@@ -648,17 +649,32 @@ async function startPm2DockerService() {
       // Pre-build images in background while containers continue to serve live traffic (zero-downtime build)
       const serviceTarget = CONFIG.service || '';
       const composeFilePath = `${CONFIG.remoteDir}/${composeFileName}`;
+      const nodeEnvValue = CONFIG.deployEnv === 'prod' ? 'production' : 'development';
+      let envFileFlag = '';
+      if (CONFIG.composeEnvFile) {
+        const remoteEnvFile = CONFIG.composeEnvFile.startsWith('/')
+          ? CONFIG.composeEnvFile
+          : `${CONFIG.remoteDir}/${CONFIG.composeEnvFile}`;
+        const existsRes = await execRemote(conn, `[ -f "${remoteEnvFile}" ] && echo "OK" || echo "MISSING"`, false);
+        if (existsRes.stdout.trim() === 'OK') {
+          envFileFlag = `--env-file "${remoteEnvFile}"`;
+          log('DOCKER', `Using compose env file: ${CONFIG.composeEnvFile} (NODE_ENV=${nodeEnvValue})`, colors.green);
+        } else {
+          log('WARN', `Configured COMPOSE_ENV_FILE "${CONFIG.composeEnvFile}" was not found on server; falling back to Docker Compose default (.env).`, colors.yellow);
+        }
+      }
+      const composeBase = `NODE_ENV=${nodeEnvValue} sudo -E docker compose ${envFileFlag} -f "${composeFilePath}"`.replace(/\s+/g, ' ').trim();
 
       if (CONFIG.build) {
         log('BUILD', 'Pre-building Docker images in background while existing containers continue serving traffic...', colors.cyan);
-        await execRemote(conn, `cd "${CONFIG.remoteDir}" && sudo docker compose -f "${composeFilePath}" build ${serviceTarget}`, true);
+        await execRemote(conn, `cd "${CONFIG.remoteDir}" && ${composeBase} build ${serviceTarget}`, true);
         log('BUILD', 'Docker images built successfully with zero live-traffic interruption.', colors.green);
       }
 
       log('PM2', `Configuring PM2 process supervisor "${CONFIG.pm2AppName}"...`, colors.cyan);
       
       const recreateFlag = CONFIG.recreate ? '--force-recreate' : '';
-      const composeArgs = `docker compose -f ${composeFilePath} up ${recreateFlag} ${serviceTarget}`.replace(/\s+/g, ' ').trim();
+      const composeArgs = `docker compose ${envFileFlag.replace(/"/g, '')} -f ${composeFilePath} up ${recreateFlag} ${serviceTarget}`.replace(/\s+/g, ' ').trim();
 
       const envPortEntries = {
         NODE_ENV: `'${CONFIG.deployEnv === 'prod' ? 'production' : 'development'}'`
@@ -759,14 +775,14 @@ ${envFormatted}
       }
 
       log('DOCKER', 'Starting Docker Compose services in detached mode (managed by Docker restart policies)...', colors.magenta);
-      await execRemote(conn, `sudo systemctl enable docker 2>/dev/null || true; cd "${CONFIG.remoteDir}" && sudo docker compose -f "${composeFilePath}" up -d ${recreateFlag} ${serviceTarget}`, true);
+      await execRemote(conn, `sudo systemctl enable docker 2>/dev/null || true; cd "${CONFIG.remoteDir}" && ${composeBase} up -d ${recreateFlag} ${serviceTarget}`, true);
 
       log('HEALTH', 'Monitoring Docker Compose container launch and health status...', colors.cyan);
       let isReady = false;
       const pollStart = Date.now();
       const maxWait = 90000;
       while (Date.now() - pollStart < maxWait) {
-        const psCheck = await execRemote(conn, `cd "${CONFIG.remoteDir}" && sudo docker compose -f "${composeFilePath}" ps 2>/dev/null || true`, false);
+        const psCheck = await execRemote(conn, `cd "${CONFIG.remoteDir}" && ${composeBase} ps 2>/dev/null || true`, false);
         const out = psCheck.stdout || '';
 
         // If any container is still starting, wait
@@ -778,7 +794,7 @@ ${envFormatted}
         // If any container exited, attempt auto-restart
         if (out.includes('Exited') || out.includes('dead')) {
           log('WARN', 'Detected exited container(s) during startup, attempting auto-restart...', colors.yellow);
-          await execRemote(conn, `cd "${CONFIG.remoteDir}" && sudo docker compose -f "${composeFilePath}" up -d 2>/dev/null || true`, false);
+          await execRemote(conn, `cd "${CONFIG.remoteDir}" && ${composeBase} up -d 2>/dev/null || true`, false);
           await new Promise(r => setTimeout(r, 3000));
           continue;
         }

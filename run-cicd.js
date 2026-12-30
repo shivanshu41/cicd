@@ -240,14 +240,14 @@ function runCommand(scriptName, args) {
 }
 
 // Run a local shell/CLI command and stream output
-function runLocalExec(cmd, args) {
+function runLocalExec(cmd, args, extraEnv = {}) {
   return new Promise((resolve, reject) => {
     log('EXEC', `Executing: ${cmd} ${args.join(' ')}`, colors.cyan);
 
     const child = spawn(cmd, args, {
       cwd: ROOT_DIR,
       stdio: 'inherit',
-      env: process.env,
+      env: { ...process.env, ...extraEnv },
       shell: process.platform === 'win32'
     });
 
@@ -320,7 +320,13 @@ function normalizeServiceItem(item, env = {}, cliFlags = {}) {
     pm2Name: item.pm2Name || undefined,
     spa: item.spa !== undefined ? Boolean(item.spa) : undefined,
     healthPath: item.healthPath || undefined,
-    envFile: item.envFile || undefined
+    envFile: item.envFile || undefined,
+    // Optional upstream TLS fields (project-agnostic)
+    upstreamProtocol: item.upstreamProtocol || item.protocol || undefined,
+    upstreamSslVerify: item.upstreamSslVerify !== undefined ? Boolean(item.upstreamSslVerify) : undefined,
+    upstreamSslCa: item.upstreamSslCa || undefined,
+    upstreamSslProtocols: item.upstreamSslProtocols || undefined,
+    upstreamSslSni: item.upstreamSslSni || undefined
   };
 }
 
@@ -596,6 +602,23 @@ async function main() {
   // Determine Deployment Environment (dev vs prod)
   const rawEnv = getConf('env', 'DEPLOY_ENV', cicdEnv.NODE_ENV || 'dev').toLowerCase();
   const deployEnv = (rawEnv === 'prod' || rawEnv === 'production') ? 'prod' : 'dev';
+  const nodeEnvValue = deployEnv === 'prod' ? 'production' : 'development';
+  const composeEnvFile = String(cliFlags['env-file'] || cliFlags['compose-env-file'] || getConf('compose-env-file', 'COMPOSE_ENV_FILE', '') || '').trim();
+
+  // Generic drift warning: in prod mode, if COMPOSE_ENV_FILE is unset and both .env and .env.production exist,
+  // inform which key names differ (never prints secret values).
+  if (deployEnv === 'prod' && !composeEnvFile) {
+    const dotEnvPath = path.resolve(ROOT_DIR, '.env');
+    const prodEnvPath = path.resolve(ROOT_DIR, '.env.production');
+    if (fs.existsSync(dotEnvPath) && fs.existsSync(prodEnvPath)) {
+      const dotEnv = parseEnvFile(dotEnvPath);
+      const prodEnv = parseEnvFile(prodEnvPath);
+      const diffKeys = Object.keys(prodEnv).filter(k => Object.prototype.hasOwnProperty.call(dotEnv, k) && dotEnv[k] !== prodEnv[k]);
+      if (diffKeys.length > 0) {
+        log('WARN', `Docker Compose reads ".env" by default, but ".env.production" differs on ${diffKeys.length} key(s): ${diffKeys.slice(0, 8).join(', ')}${diffKeys.length > 8 ? ', ...' : ''}. Set COMPOSE_ENV_FILE=.env.production in .env.cicd if you want Compose to load it.`, colors.yellow);
+      }
+    }
+  }
 
   // Determine Domain Mode ('domain' | 'free' | 'local')
   let domainMode = 'domain';
@@ -989,9 +1012,16 @@ async function main() {
           log('STEP 3', `Starting local Docker Compose stack (${composeFile})...`, colors.cyan);
           console.log(`${colors.bright}------------------------------------------------------------------------------${colors.reset}\n`);
 
-          const composeArgs = ['compose', '-f', composeFile, 'up', '-d'];
+          const composeArgs = ['compose'];
+          if (composeEnvFile && fs.existsSync(path.resolve(ROOT_DIR, composeEnvFile))) {
+            composeArgs.push('--env-file', composeEnvFile);
+            log('DOCKER', `Using compose env file: ${composeEnvFile} (NODE_ENV=${nodeEnvValue})`, colors.green);
+          } else if (composeEnvFile) {
+            log('WARN', `Configured COMPOSE_ENV_FILE "${composeEnvFile}" not found; using Docker Compose default (.env).`, colors.yellow);
+          }
+          composeArgs.push('-f', composeFile, 'up', '-d');
           if (dockerBuild) composeArgs.push('--build');
-          await runLocalExec('docker', composeArgs);
+          await runLocalExec('docker', composeArgs, { NODE_ENV: nodeEnvValue });
         } else {
           console.log(`\n${colors.bright}------------------------------------------------------------------------------${colors.reset}`);
           log('STEP 3', `Starting containerized PM2 & Docker Compose stack (${composeFile})...`, colors.cyan);
@@ -1008,6 +1038,7 @@ async function main() {
             `--build=${dockerBuild ? 'true' : 'false'}`,
             `--keep-alive=${sshKeepAlive}`
           ];
+          if (composeEnvFile) serverArgs.push(`--env-file=${composeEnvFile}`);
           if (sshKey) serverArgs.push(`--key=${sshKey}`);
           if (sshPass) serverArgs.push(`--pass=${sshPass}`);
           if (cleanDeploy) serverArgs.push('--clean');
@@ -1133,6 +1164,7 @@ async function main() {
         `--host=${sshHost}`,
         `--user=${sshUser}`,
         `--port=${sshPort}`,
+        `--dest=${remoteDir}`,
         `--keep-alive=${sshKeepAlive}`
       ];
       if (sshKey) sslArgs.push(`--key=${sshKey}`);
@@ -1154,10 +1186,64 @@ async function main() {
         if (s.isApex) sslArgs.push(`--${s.key}-apex=true`);
         if (s.path) sslArgs.push(`--${s.key}-path=${s.path}`);
         if (s.clientMaxBodySize) sslArgs.push(`--${s.key}-body-size=${s.clientMaxBodySize}`);
+        if (s.upstreamProtocol) sslArgs.push(`--${s.key}-upstream-protocol=${s.upstreamProtocol}`);
+        if (s.upstreamSslVerify !== undefined) sslArgs.push(`--${s.key}-upstream-ssl-verify=${s.upstreamSslVerify}`);
+        if (s.upstreamSslCa) sslArgs.push(`--${s.key}-upstream-ssl-ca=${s.upstreamSslCa}`);
+        if (s.upstreamSslProtocols) sslArgs.push(`--${s.key}-upstream-ssl-protocols=${s.upstreamSslProtocols}`);
+        if (s.upstreamSslSni) sslArgs.push(`--${s.key}-upstream-ssl-sni=${s.upstreamSslSni}`);
+        if (s.healthPath) sslArgs.push(`--${s.key}-health-path=${s.healthPath}`);
       });
 
       await runCommand('setup-ssl-domain.js', sslArgs);
     }
+  }
+
+  // Post-deploy container health check for remote Docker stacks
+  if (domainMode !== 'local' && projectType === 'containerized' && !cliFlags['skip-verify'] && !cliFlags['skip-server']) {
+    try {
+      const { Client } = require('ssh2');
+      await new Promise((resolve) => {
+        const conn = new Client();
+        conn.on('ready', () => {
+          const checkCmd = [
+            `cd "${remoteDir}" 2>/dev/null || true`,
+            'BAD=$(docker ps -a --format "{{.Names}}|{{.Status}}" | grep -iE "restarting|unhealthy|exited \\([1-9]" || true)',
+            'if [ -n "$BAD" ]; then',
+            '  echo "___UNHEALTHY___"',
+            '  echo "$BAD"',
+            '  echo "$BAD" | while IFS="|" read -r NAME ST; do',
+            '    echo "--- logs: $NAME ($ST) ---"',
+            '    docker logs --tail 20 "$NAME" 2>&1 || true',
+            '  done',
+            'else',
+            '  echo "___ALL_HEALTHY___"',
+            'fi'
+          ].join('\n');
+          conn.exec(checkCmd, (err, stream) => {
+            if (err) { conn.end(); return resolve(); }
+            let out = '';
+            stream.on('data', d => { out += d.toString(); });
+            stream.stderr.on('data', d => { out += d.toString(); });
+            stream.on('close', () => {
+              if (out.includes('___UNHEALTHY___')) {
+                log('VERIFY', '✖ One or more containers are restarting, exited with error, or unhealthy:', colors.red);
+                console.error(out.replace('___UNHEALTHY___', '').trim());
+              } else {
+                log('VERIFY', '✔ All running containers look healthy (no crash-loops or non-zero exits).', colors.green);
+              }
+              conn.end();
+              resolve();
+            });
+          });
+        }).on('error', () => resolve()).connect({
+          host: sshHost,
+          port: parseInt(sshPort, 10),
+          username: sshUser,
+          ...(sshPass ? { password: sshPass } : {}),
+          ...(sshKey && fs.existsSync(path.resolve(sshKey)) ? { privateKey: fs.readFileSync(path.resolve(sshKey)) } : {})
+        });
+      });
+    } catch (_) {}
   }
 
   // ----------------------------------------------------------------------------

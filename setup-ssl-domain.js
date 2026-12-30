@@ -98,14 +98,16 @@ function parseEnvContent(content) {
 }
 
 function loadEnvFiles() {
+  // Load app env files first (lowest priority) and `.env.cicd` last so CI/CD settings
+  // are never silently overridden by app env variables like TARGET_DOMAIN or PORT.
   const candidateFiles = [
-    '.env.cicd',
-    'env.docker',
-    'env.frontend.docker',
-    '.env',
-    '.env.production',
+    '.env.local',
     '.env.development',
-    '.env.local'
+    '.env.production',
+    '.env',
+    'env.frontend.docker',
+    'env.docker',
+    '.env.cicd'
   ];
   let merged = {};
   for (const f of candidateFiles) {
@@ -157,6 +159,48 @@ function normalizeServiceItem(item, env = {}, cliFlags = {}) {
 
   const clientMaxBodySize = item.clientMaxBodySize || item.maxBodySize || (serviceKey === 'api' ? '60M' : null);
 
+  const rawProto = String(
+    cliFlags[`${flagKey}-upstream-protocol`] ||
+    env[`${prefix}_UPSTREAM_PROTOCOL`] ||
+    item.upstreamProtocol ||
+    item.protocol ||
+    'http'
+  ).trim().toLowerCase();
+  const upstreamProtocol = (rawProto === 'https' || rawProto === 'auto') ? rawProto : 'http';
+
+  const rawSslVerify = cliFlags[`${flagKey}-upstream-ssl-verify`] !== undefined
+    ? cliFlags[`${flagKey}-upstream-ssl-verify`]
+    : (item.upstreamSslVerify !== undefined ? item.upstreamSslVerify : env[`${prefix}_UPSTREAM_SSL_VERIFY`]);
+  const upstreamSslVerify = rawSslVerify === true || rawSslVerify === 'true';
+
+  const upstreamSslCa = (
+    cliFlags[`${flagKey}-upstream-ssl-ca`] ||
+    env[`${prefix}_UPSTREAM_SSL_CA`] ||
+    item.upstreamSslCa ||
+    ''
+  ).toString().trim();
+
+  const upstreamSslProtocols = (
+    cliFlags[`${flagKey}-upstream-ssl-protocols`] ||
+    env[`${prefix}_UPSTREAM_SSL_PROTOCOLS`] ||
+    item.upstreamSslProtocols ||
+    ''
+  ).toString().trim();
+
+  const upstreamSslSni = (
+    cliFlags[`${flagKey}-upstream-ssl-sni`] ||
+    env[`${prefix}_UPSTREAM_SSL_SNI`] ||
+    item.upstreamSslSni ||
+    ''
+  ).toString().trim();
+
+  const healthPath = (
+    cliFlags[`${flagKey}-health-path`] ||
+    env[`${prefix}_HEALTH_PATH`] ||
+    item.healthPath ||
+    '/'
+  ).toString().trim() || '/';
+
   return {
     key: serviceKey,
     prefix,
@@ -166,7 +210,13 @@ function normalizeServiceItem(item, env = {}, cliFlags = {}) {
     enabled,
     isApex,
     path: pathVal,
-    clientMaxBodySize
+    clientMaxBodySize,
+    upstreamProtocol,
+    upstreamSslVerify,
+    upstreamSslCa,
+    upstreamSslProtocols,
+    upstreamSslSni,
+    healthPath
   };
 }
 
@@ -588,6 +638,8 @@ async function startSslDomainSetup() {
       log('DOMAINS', 'Configuring microservice public endpoints & port routing:', colors.magenta);
       const serverBlocks = [];
       const certbotDomains = [];
+      const verifyTargets = [];
+      const remoteDir = (cliFlags.dest || cliFlags.d || getEnv('REMOTE_DIR') || '').toString().trim();
 
       for (const s of services) {
         const domain = CONFIG.useFreeDomainFallback
@@ -610,10 +662,57 @@ async function startSslDomainSetup() {
 
         const serverNames = serverNamesList.join(' ');
 
-        console.log(`  - ${s.name.padEnd(16)}: ${colors.cyan}https://${domain}${colors.reset} -> http://127.0.0.1:${s.port}`);
+        // Resolve upstream protocol (supports 'http', 'https', and 'auto' loopback probe)
+        let upstreamProto = s.upstreamProtocol || 'http';
+        if (upstreamProto === 'auto') {
+          try {
+            const probeCmd = `bash -lc 'if curl -sS -m 3 -o /dev/null http://127.0.0.1:${s.port}/ 2>/dev/null; then echo http; elif curl -skS -m 3 -o /dev/null https://127.0.0.1:${s.port}/ 2>/dev/null; then echo https; else echo http; fi'`;
+            const probeRes = await execRemote(conn, probeCmd);
+            const detectedProto = probeRes.stdout.trim();
+            upstreamProto = detectedProto === 'https' ? 'https' : 'http';
+            log('PROBE', `[${s.name}] Auto-detected upstream protocol on 127.0.0.1:${s.port} -> ${upstreamProto.toUpperCase()}`, colors.cyan);
+          } catch (_) {
+            upstreamProto = 'http';
+          }
+        } else if (upstreamProto === 'http') {
+          // Non-fatal compatibility check: warn loudly if port speaks TLS instead of HTTP
+          try {
+            const warnProbe = `bash -lc 'if ! curl -sS -m 2 -o /dev/null http://127.0.0.1:${s.port}/ 2>/dev/null && curl -skS -m 2 -o /dev/null https://127.0.0.1:${s.port}/ 2>/dev/null; then echo TLS_DETECTED; fi'`;
+            const warnRes = await execRemote(conn, warnProbe);
+            if (warnRes.stdout.trim() === 'TLS_DETECTED') {
+              log('WARN', `[${s.name}] Port ${s.port} appears to require TLS/HTTPS! Set "upstreamProtocol": "https" (or "auto") in cicd.services.json to avoid 502 Bad Gateway.`, colors.yellow);
+            }
+          } catch (_) {}
+        }
+
+        console.log(`  - ${s.name.padEnd(16)}: ${colors.cyan}https://${domain}${colors.reset} -> ${upstreamProto}://127.0.0.1:${s.port}`);
+        verifyTargets.push({ name: s.name, domain, healthPath: s.healthPath || '/' });
 
         const bodyLimitHeader = s.clientMaxBodySize ? `        client_max_body_size ${s.clientMaxBodySize};` : '';
         const upstreamName = `upstream_${(s.service || s.name).toLowerCase().replace(/[^a-z0-9_-]/g, '_')}`;
+
+        const sslLines = [];
+        if (upstreamProto === 'https') {
+          sslLines.push('        proxy_ssl_server_name on;');
+          if (s.upstreamSslSni) {
+            sslLines.push(`        proxy_ssl_name ${s.upstreamSslSni};`);
+          }
+          if (s.upstreamSslProtocols) {
+            sslLines.push(`        proxy_ssl_protocols ${s.upstreamSslProtocols};`);
+          }
+          sslLines.push('        proxy_ssl_session_reuse on;');
+          if (s.upstreamSslVerify && s.upstreamSslCa) {
+            const resolvedCa = path.posix.isAbsolute(s.upstreamSslCa)
+              ? s.upstreamSslCa
+              : (remoteDir ? path.posix.join(remoteDir, s.upstreamSslCa.replace(/\\/g, '/')) : s.upstreamSslCa.replace(/\\/g, '/'));
+            sslLines.push(`        proxy_ssl_trusted_certificate ${resolvedCa};`);
+            sslLines.push('        proxy_ssl_verify on;');
+            sslLines.push('        proxy_ssl_verify_depth 2;');
+          } else {
+            sslLines.push('        proxy_ssl_verify off;');
+          }
+        }
+        const sslBlock = sslLines.length > 0 ? '\n' + sslLines.join('\n') : '';
 
         serverBlocks.push(`
 upstream ${upstreamName} {
@@ -625,15 +724,21 @@ server {
     listen 80;
     server_name ${serverNames};
     location / {
-        proxy_pass http://${upstreamName};
+        set $conn_hdr "";
+        if ($http_upgrade != "") {
+            set $conn_hdr "upgrade";
+        }
+        proxy_pass ${upstreamProto}://${upstreamName};
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection 'upgrade';
+        proxy_set_header Connection $conn_hdr;
         proxy_set_header Host $host;
         proxy_cache_bypass $http_upgrade;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Port $server_port;${sslBlock}
 
         # Zero-downtime resilience: hold and retry during container boot/restart
         proxy_connect_timeout 5s;
@@ -684,6 +789,31 @@ ${bodyLimitHeader}
         log('CERTBOT', `Requesting TLS/SSL certificate for ${d}...`, colors.magenta);
         const certbotCmd = `sudo certbot --nginx --non-interactive --agree-tos -m ${CONFIG.email} -d ${d} --redirect || true`;
         await execRemote(conn, certbotCmd);
+      }
+
+      // Post-setup verification: check each public HTTPS endpoint via local Nginx (--resolve)
+      log('VERIFY', 'Verifying proxied HTTPS endpoints through Nginx...', colors.cyan);
+      let verifyFailed = false;
+      for (const t of verifyTargets) {
+        const hp = t.healthPath.startsWith('/') ? t.healthPath : `/${t.healthPath}`;
+        const checkCmd = `curl -skS -m 10 -o /dev/null -w "%{http_code}" --resolve "${t.domain}:443:127.0.0.1" "https://${t.domain}${hp}" || echo "000"`;
+        try {
+          const checkRes = await execRemote(conn, checkCmd);
+          const code = checkRes.stdout.trim().split(/\s+/).pop() || '000';
+          if (code === '000' || code === '502' || code === '503' || code === '504') {
+            log('VERIFY', `✖ ${t.name} (https://${t.domain}${hp}) returned HTTP ${code}!`, colors.red);
+            verifyFailed = true;
+          } else {
+            log('VERIFY', `✔ ${t.name} (https://${t.domain}${hp}) -> HTTP ${code}`, colors.green);
+          }
+        } catch (_) {
+          log('VERIFY', `✖ Failed to verify https://${t.domain}${hp}`, colors.red);
+          verifyFailed = true;
+        }
+      }
+      if (verifyFailed) {
+        log('NGINX-ERR', 'Recent Nginx error log entries:', colors.yellow);
+        await execRemote(conn, 'sudo tail -n 15 /var/log/nginx/error.log 2>&1 || true');
       }
 
       console.log(`\n${colors.green}${colors.bright}=====================================================${colors.reset}`);
