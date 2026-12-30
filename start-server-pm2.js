@@ -663,7 +663,7 @@ async function startPm2DockerService() {
           log('WARN', `Configured COMPOSE_ENV_FILE "${CONFIG.composeEnvFile}" was not found on server; falling back to Docker Compose default (.env).`, colors.yellow);
         }
       }
-      const composeBase = `NODE_ENV=${nodeEnvValue} sudo -E docker compose ${envFileFlag} -f "${composeFilePath}"`.replace(/\s+/g, ' ').trim();
+      const composeBase = `sudo env NODE_ENV=${nodeEnvValue} docker compose ${envFileFlag} -f "${composeFilePath}"`.replace(/\s+/g, ' ').trim();
 
       if (CONFIG.build) {
         log('BUILD', 'Pre-building Docker images in background while existing containers continue serving traffic...', colors.cyan);
